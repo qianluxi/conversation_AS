@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.14.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.14.1`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -279,7 +279,8 @@ python -m agentorchestrator --config config.yaml send --agent opencode --text "�
 ### OpenCode 工作区外权限
 
 OpenCode 对工作区外路径会生成 `external_directory` 权限请求。协调器会在等待
-响应期间轮询当前 session 的权限列表：
+响应期间轮询当前 session 的权限列表，并沿 `parentID` 同时处理主会话派生的
+`task` 子代理权限；不会处理其他 run 的子会话。
 
 - 工作区、系统临时目录和 `opencode.external_directory_allow` 中的路径自动放行
   （回复 `once`，不持久化）；
@@ -415,7 +416,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 111 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 112 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

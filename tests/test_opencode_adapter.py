@@ -469,3 +469,64 @@ def test_external_directory_permission_asks_ui_outside_roots(tmp_path: Path) -> 
             assert outside in state["permission_tool"]
 
     run(scenario())
+
+def test_subagent_permission_is_handled_by_parent_run(tmp_path: Path) -> None:
+    state: dict[str, Any] = {"allowed": False, "reply": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path == "/session":
+            return httpx.Response(200, json={"id": "ses_main"})
+        if path == "/session/ses_main":
+            return httpx.Response(200, json={"id": "ses_main"})
+        if path == "/session/ses_sub":
+            return httpx.Response(200, json={"id": "ses_sub", "parentID": "ses_main"})
+        if path == "/session/ses_main/prompt_async":
+            body = json.loads(request.content)
+            state["user_id"] = body["messageID"]
+            return httpx.Response(204)
+        if path == "/session/ses_main/message":
+            if not state.get("user_id"):
+                return httpx.Response(200, json=[])
+            info = {"id": "msg_a", "sessionID": "ses_main", "role": "assistant",
+                    "parentID": state["user_id"], "time": {"created": 2000}}
+            if state["allowed"]:
+                info["time"]["completed"] = 3000
+                part = {"type": "text", "text": "done"}
+            else:
+                part = {"type": "text", "text": "waiting"}
+            return httpx.Response(200, json=[
+                {"info": {"id": "msg_user", "sessionID": "ses_main", "role": "user",
+                          "time": {"created": 1000}},
+                 "parts": [{"type": "text", "text": "hi"}]},
+                {"info": info, "parts": [part]},
+            ])
+        if path == "/permission":
+            return httpx.Response(200, json=[{
+                "id": "per-sub",
+                "sessionID": "ses_sub",
+                "permission": "external_directory",
+                "patterns": [str(tmp_path / "reference" / "*")],
+                "metadata": {},
+                "always": [],
+                "tool": {"messageID": "msg_sub", "callID": "call-sub"},
+            }])
+        if path == "/permission/per-sub/reply":
+            state["reply"] = json.loads(request.content.decode("utf-8"))
+            state["allowed"] = True
+            return httpx.Response(200, json=True)
+        return httpx.Response(404, json={"error": path})
+
+    async def scenario() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            adapter = OpenCodeAdapter(
+                "oc", _settings(directory=str(tmp_path)), client=client,
+            )
+            session_id = await adapter.create_session("run-subagent")
+            ref = await adapter.send_message(session_id, "hi")
+            reply = await adapter.wait_response(ref, timeout=2)
+            assert reply.text == "done"
+            assert state["reply"] == {"reply": "once"}
+
+    run(scenario())

@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.14.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.14.1 |
 
 ## OpenCode
 
@@ -85,6 +85,9 @@
 - 0.14.0：增加 md 交付物与继承。每次 run 结束生成
   `data/deliverables/<workspace-hash>/<run_id>.md`；启动时可选择继承同工作区上一次
   交付物，并把内容注入 Planner/Worker/Reviewer。继承只限 md，不共享完整对话。
+- 0.14.1：OpenCode 权限桥覆盖 `task` 子代理。通过 `/session/{id}` 的 parentID
+  判断子会话归属，只处理当前 run 的会话；避免子代理访问外部目录时权限无人处理，
+  主任务一直等到 3600s 超时。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

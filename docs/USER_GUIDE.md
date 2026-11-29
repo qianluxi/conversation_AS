@@ -321,6 +321,7 @@ python -m agentorchestrator --config config.yaml ui
 - ACP 工具授权会弹出确认（允许一次/允许/拒绝，超时拒绝）；
 - OpenCode 访问工作区外路径时会弹出授权：工作区、系统临时目录自动放行；
   其他目录可选「允许一次 / 始终允许 / 拒绝」，超时拒绝；
+  该处理同时覆盖 OpenCode 的 `task` 子代理（按 parentID 归属当前 run）；
   启动表单的「额外允许的外部目录」可预先填写参考仓库等路径，随 run 保存并复用；
 - 每次 run 结束会生成 md 交付物（`data/deliverables/<workspace-hash>/<run_id>.md`），
   可在运行详情看到路径；启动时可勾选「继承同工作区上一次的 md 交付物」，只注入该

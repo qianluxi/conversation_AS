@@ -72,6 +72,7 @@ class OpenCodeAdapter(AgentAdapter):
         self._pending: dict[str, _Pending] = {}
         self._replies: dict[str, AgentReply] = {}
         self._permission_seen: set[str] = set()
+        self._permission_parents: dict[str, str | None] = {}
         self.permission_handler: PermissionHandler | None = None
 
     # ---- http helpers -----------------------------------------------------
@@ -370,10 +371,43 @@ class OpenCodeAdapter(AgentAdapter):
                 timeout=min(self._request_timeout, 10.0),
             )
             items = response.json().get("data") or []
-        return [
-            item for item in items
-            if isinstance(item, dict) and item.get("sessionID") == session_id
-        ]
+        return [item for item in items if isinstance(item, dict)]
+
+    async def _session_parent(self, session_id: str) -> str | None:
+        if session_id in self._permission_parents:
+            return self._permission_parents[session_id]
+        try:
+            response = await self._request(
+                "GET", f"/session/{session_id}", params=self._params(),
+                timeout=min(self._request_timeout, 10.0),
+            )
+            payload = response.json()
+        except AdapterRemoteError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            response = await self._request(
+                "GET", f"/api/session/{session_id}",
+                timeout=min(self._request_timeout, 10.0),
+            )
+            payload = response.json().get("data") or {}
+        parent = payload.get("parentID") or payload.get("parentId")
+        parent_id = str(parent) if parent else None
+        self._permission_parents[session_id] = parent_id
+        return parent_id
+
+    async def _session_belongs(self, session_id: str, main_session_id: str) -> bool:
+        current = session_id
+        for _ in range(12):
+            if current == main_session_id:
+                return True
+            try:
+                parent = await self._session_parent(current)
+            except AdapterError:
+                return False
+            if not parent:
+                return False
+            current = parent
+        return False
 
     async def _reply_permission(self, request_id: str, session_id: str,
                                 reply: str) -> None:
@@ -450,6 +484,11 @@ class OpenCodeAdapter(AgentAdapter):
             request_id = str(request.get("id") or "")
             if not request_id or request_id in self._permission_seen:
                 continue
+            request_session = str(request.get("sessionID") or "")
+            if not request_session or not await self._session_belongs(
+                request_session, session_id,
+            ):
+                continue
             name = str(request.get("permission") or request.get("action") or "unknown")
             patterns = [str(item) for item in (
                 request.get("patterns") or request.get("resources") or []
@@ -464,7 +503,7 @@ class OpenCodeAdapter(AgentAdapter):
                 try:
                     result = await self.permission_handler(
                         self._permission_message(
-                            session_id, name, patterns, request.get("metadata"),
+                            request_session, name, patterns, request.get("metadata"),
                         )
                     )
                     reply = self._permission_reply(result)
@@ -477,7 +516,7 @@ class OpenCodeAdapter(AgentAdapter):
                 reply = "reject"
             self._permission_seen.add(request_id)
             try:
-                await self._reply_permission(request_id, session_id, reply)
+                await self._reply_permission(request_id, request_session, reply)
             except AdapterError as exc:
                 self._permission_seen.discard(request_id)
                 log.warning("回复 OpenCode 权限请求失败：%s", exc)
