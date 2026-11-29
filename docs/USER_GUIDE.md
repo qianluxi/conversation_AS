@@ -295,6 +295,7 @@ Windows 下可直接双击项目根目录的 **`start.bat`**。它会：
 1. 检查 Python 与 Web 依赖；
 2. 检查 WorkBuddy 桌面端是否运行（未运行会提示）；
 3. 在 4097 启动一个专用 OpenCode 服务（密码写入 `data/opencode-password.txt`）；
+   若 4097 已在运行，则**以密码文件为准**，不会用外部环境变量覆盖，并校验健康状态；
 4. 启动界面并打开 `http://127.0.0.1:8765/`。
 
 如果已有旧 `config.yaml`，请把 `agents.opencode.base_url` 改成
@@ -427,6 +428,9 @@ python -m agentorchestrator --config config.yaml run --goal "审查特征工程�
 - OpenCode：
   - 确认 `$env:OPENCODE_SERVER_PASSWORD` 与 `config.yaml` 的 `password` 一致，
     用户名固定 `opencode`；
+  - 若 4097 已在运行，`start.bat` 以 `data/opencode-password.txt` 为准，不会用
+    外部环境变量覆盖；如果页面仍报鉴权失败，请关闭“OpenCode 4097”窗口后重新运行
+    `start.bat`，并重启 UI，使两者使用同一密码；
   - 若报 `invalid api key`（例如默认 DeepSeek key 失效），在界面「OpenCode 模型」
     中改选已配置的模型（推荐 `opencode-go/deepseek-v4.1-flash`），或在配置中设置
     `provider_id` / `model_id`。

@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.13.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.13.1 |
 
 ## OpenCode
 
@@ -79,6 +79,9 @@
 - 0.13.0：Web UI 增加「额外允许的外部目录」；随 run 保存、继续任务时复用，并用
   `localStorage` 记住。后端通过 `StartRunRequest.external_directory_allow` 注入
   OpenCode 权限白名单。
+- 0.13.1：修复 OpenCode 401。`start.bat` 在 4097 已运行时不再用外部环境变量覆盖
+  `data/opencode-password.txt`，并校验 4097 健康状态；密码不一致时提示重启
+  OpenCode 窗口/UI。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

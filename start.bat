@@ -48,20 +48,35 @@ if errorlevel 1 (
 )
 
 rem ---- OpenCode password ---------------------------------------------------
-if not defined OPENCODE_SERVER_PASSWORD (
+set "OC_RUNNING="
+powershell -NoProfile -Command "if (Get-NetTCPConnection -State Listen -LocalPort 4097 -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>nul
+if not errorlevel 1 set "OC_RUNNING=1"
+
+if defined OC_RUNNING (
+  rem 已在运行：不要把外部环境变量写进密码文件，避免 UI/服务密码不一致。
   if exist "data\opencode-password.txt" (
     set /p OPENCODE_SERVER_PASSWORD=<"data\opencode-password.txt"
+  ) else if defined OPENCODE_SERVER_PASSWORD (
+    echo [WARN] data\opencode-password.txt missing; using current OPENCODE_SERVER_PASSWORD.
   ) else (
-    for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "[guid]::NewGuid().ToString()"`) do set "OPENCODE_SERVER_PASSWORD=%%i"
+    echo [WARN] OpenCode is running but data\opencode-password.txt is missing.
+    echo        Set OPENCODE_SERVER_PASSWORD to match the running server.
   )
+) else (
+  if not defined OPENCODE_SERVER_PASSWORD (
+    if exist "data\opencode-password.txt" (
+      set /p OPENCODE_SERVER_PASSWORD=<"data\opencode-password.txt"
+    ) else (
+      for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "[guid]::NewGuid().ToString()"`) do set "OPENCODE_SERVER_PASSWORD=%%i"
+    )
+  )
+  if not exist "data" mkdir "data"
+  >"data\opencode-password.txt" echo %OPENCODE_SERVER_PASSWORD%
 )
-if not exist "data" mkdir "data"
->"data\opencode-password.txt" echo %OPENCODE_SERVER_PASSWORD%
 
 rem ---- dedicated OpenCode server on 4097 -----------------------------------
 set "OPENCODE_BASE_URL=http://127.0.0.1:4097"
-powershell -NoProfile -Command "if (Get-NetTCPConnection -State Listen -LocalPort 4097 -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>nul
-if errorlevel 1 (
+if not defined OC_RUNNING (
   where opencode >nul 2>nul
   if errorlevel 1 (
     echo [WARN] opencode CLI not found. UI will use %OPENCODE_BASE_URL% and may fail health checks.
@@ -70,6 +85,17 @@ if errorlevel 1 (
     start "OpenCode 4097" cmd /k "set OPENCODE_SERVER_PASSWORD=%OPENCODE_SERVER_PASSWORD%&& opencode serve --hostname 127.0.0.1 --port 4097"
     powershell -NoProfile -Command "$ok=$false; for($i=0;$i -lt 60;$i++){ Start-Sleep -Milliseconds 500; if(Get-NetTCPConnection -State Listen -LocalPort 4097 -ErrorAction SilentlyContinue){$ok=$true;break} }; if($ok){exit 0}else{exit 1}" >nul 2>nul
     if errorlevel 1 echo [WARN] OpenCode did not start within 30s. Check the OpenCode window.
+  )
+)
+
+rem ---- verify OpenCode password matches the running server ------------------
+if defined OPENCODE_SERVER_PASSWORD (
+  powershell -NoProfile -Command "$pw=$env:OPENCODE_SERVER_PASSWORD; $b=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('opencode:'+$pw)); try { $r=Invoke-WebRequest -Uri 'http://127.0.0.1:4097/global/health' -Headers @{Authorization=('Basic '+$b)} -UseBasicParsing -TimeoutSec 5; if($r.StatusCode -ne 200){exit 1} } catch { if($_.Exception.Response.StatusCode.value__ -eq 401){exit 2}else{exit 1} }" >nul 2>nul
+  if errorlevel 2 (
+    echo [WARN] OpenCode 4097 使用了不同的密码。
+    echo        请关闭 OpenCode 4097 窗口后重新运行 start.bat，或恢复 data\opencode-password.txt。
+  ) else if errorlevel 1 (
+    echo [WARN] 无法验证 OpenCode 4097 健康状态，请检查 OpenCode 窗口。
   )
 )
 
