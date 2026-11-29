@@ -149,6 +149,13 @@
           <div id="directoryHint" class="muted" style="margin-top:6px"></div>
         </div>
       </div>
+      <div class="row" style="grid-template-columns: 1fr">
+        <div>
+          <label>额外允许的外部目录（每行一个，可留空）</label>
+          <textarea id="externalAllow" rows="3" placeholder="例如 F:/PyProjects/saltline"></textarea>
+          <div class="muted" style="margin-top:6px">工作区和系统临时目录已自动允许；这里填写参考仓库等额外路径，避免每次弹权限。</div>
+        </div>
+      </div>
       <div class="row" style="grid-template-columns: 1fr 1fr">
         <div>
           <label>OpenCode 模型</label>
@@ -327,11 +334,20 @@ async function checkHealth() {
   }
 }
 
+function parseExternalDirs() {
+  return $("externalAllow").value
+    .split(/\r?\n|,/)
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
 async function startRun() {
   if (running) return;
   const goal = $("goal").value.trim();
   if (!goal) { setError("请先填写任务目标。"); return; }
   setError("");
+  const externalDirs = parseExternalDirs();
+  localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -344,6 +360,7 @@ async function startRun() {
       opencode_model: $("opencodeModel").value || null,
       opencode_directory: $("opencodeDirectory").value.trim() || null,
       opencode_agent: $("opencodeAgent").value || null,
+      external_directory_allow: externalDirs,
       max_rounds: Number($("maxRounds").value) || 2,
       timeout: Number($("timeout").value) || 3600,
     };
@@ -721,6 +738,7 @@ function bindTabs() {
 
 async function boot() {
   bindTabs();
+  $("externalAllow").value = localStorage.getItem("externalAllowDirs") || "";
   $("startBtn").addEventListener("click", startRun);
   $("healthBtn").addEventListener("click", checkHealth);
   try {

@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.12.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.13.0 |
 
 ## OpenCode
 
@@ -76,6 +76,9 @@
   超时按拒绝处理。修复外部临时目录读写请求一直挂起的问题。
 - 0.12.1：修正 `start.bat` 顺序。即使 UI 已在 8765 运行，双击脚本也会先检查并启动
   4097 的 OpenCode，再打开页面；同时修正连接错误里硬编码的 4096 提示。
+- 0.13.0：Web UI 增加「额外允许的外部目录」；随 run 保存、继续任务时复用，并用
+  `localStorage` 记住。后端通过 `StartRunRequest.external_directory_allow` 注入
+  OpenCode 权限白名单。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

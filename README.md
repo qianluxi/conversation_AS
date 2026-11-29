@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.12.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.13.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -283,6 +283,8 @@ OpenCode 对工作区外路径会生成 `external_directory` 权限请求。协�
 
 - 工作区、系统临时目录和 `opencode.external_directory_allow` 中的路径自动放行
   （回复 `once`，不持久化）；
+- Web UI 启动表单可直接填写「额外允许的外部目录（每行一个）」，会随 run 保存并
+  在「继续此任务」时复用；输入内容用浏览器 `localStorage` 记住；
 - 其他外部路径在 Web UI 弹出确认：允许一次 / 始终允许该路径 / 拒绝；
 - 无 UI（CLI）或超时未确认时按拒绝处理；
 - `read/list/glob/grep` 在允许目录内自动放行；`bash/execute` 等按现有权限策略

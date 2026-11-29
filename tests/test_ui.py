@@ -41,6 +41,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "取消运行" in page.text
             assert "需要工具授权" in page.text
             assert "继续等待" in page.text
+            assert "额外允许的外部目录" in page.text
             assert client.get("/api/permissions").json() == []
             assert client.post(
                 "/api/permissions/not-found", json={"decision": "deny"}
@@ -60,6 +61,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
                 "worker": "worker",
                 "max_rounds": 1,
                 "timeout": 10,
+                "external_directory_allow": ["F:/PyProjects/saltline"],
             })
             assert response.status_code == 200
             run_id = response.json()["run_id"]
@@ -74,6 +76,9 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert data["run"]["status"] == "completed"
             assert data["run"]["phase"] == "completed"
             assert data["run"]["metadata"]["approved"] is True
+            assert data["run"]["metadata"]["external_directory_allow"] == [
+                "F:/PyProjects/saltline"
+            ]
             assert "执行完成" in data["final_output"]
             assert any(message["from_agent"] == "worker" for message in data["messages"])
             assert data["steps"] and all(step["state"] == "completed" for step in data["steps"])

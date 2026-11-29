@@ -36,6 +36,7 @@ class StartRunRequest(BaseModel):
     opencode_model: str | None = None
     opencode_directory: str | None = None
     opencode_agent: str | None = None
+    external_directory_allow: list[str] = Field(default_factory=list)
 
 
 class ResumeRequest(BaseModel):
@@ -98,7 +99,8 @@ def _json(model: Any) -> Any:
 
 def _apply_opencode_overrides(adapters: dict[str, Any], spec: str | None,
                               directory: str | None,
-                              agent: str | None = None) -> None:
+                              agent: str | None = None,
+                              external_dirs: list[str] | None = None) -> None:
     updates: dict[str, Any] = {}
     if spec and "/" in spec:
         provider_id, model_id = spec.split("/", 1)
@@ -108,11 +110,17 @@ def _apply_opencode_overrides(adapters: dict[str, Any], spec: str | None,
         updates["directory"] = directory
     if agent:
         updates["agent"] = agent
-    if not updates:
+    if not updates and not external_dirs:
         return
     for adapter in adapters.values():
         if getattr(adapter, "kind", "") == "opencode":
-            adapter.settings = adapter.settings.model_copy(update=updates)
+            adapter_updates = dict(updates)
+            if external_dirs:
+                configured = getattr(adapter.settings, "external_directory_allow", [])
+                adapter_updates["external_directory_allow"] = list(dict.fromkeys(
+                    [*configured, *external_dirs]
+                ))
+            adapter.settings = adapter.settings.model_copy(update=adapter_updates)
 
 
 def _derive_workflow(store: Store, run: Any) -> dict[str, Any]:
@@ -307,10 +315,11 @@ def create_app(config: AppConfig, store: Store,
             if not candidate.is_dir():
                 raise HTTPException(400, f"OpenCode 工作目录不存在：{payload.opencode_directory}")
             directory = str(candidate.resolve())
+        external_dirs = [item.strip() for item in payload.external_directory_allow if item.strip()]
 
         adapters = build_adapters(cfg)
         _apply_opencode_overrides(adapters, payload.opencode_model, directory,
-                                  payload.opencode_agent)
+                                  payload.opencode_agent, external_dirs)
         try:
             conversation = Conversation(store, adapters, goal=payload.goal)
         except Exception:
@@ -328,6 +337,7 @@ def create_app(config: AppConfig, store: Store,
             "workspace": directory,
             "opencode_model": payload.opencode_model,
             "opencode_agent": payload.opencode_agent,
+            "external_directory_allow": external_dirs,
             "max_rounds": payload.max_rounds,
             "timeout": payload.timeout,
             "read_only": payload.opencode_agent == "plan",
@@ -411,6 +421,9 @@ def create_app(config: AppConfig, store: Store,
                 except Exception as exc:  # noqa: BLE001 - 推断失败则用配置默认
                     log.warning("无法从父 run 会话推断模型/角色：%s", exc)
         _apply_opencode_overrides(adapters, model_spec, workspace, agent_name)
+        external_dirs = list(parent.metadata.get("external_directory_allow") or [])
+        if external_dirs:
+            _apply_opencode_overrides(adapters, None, None, None, external_dirs)
         try:
             conversation = Conversation(store, adapters, goal=goal)
         except Exception:
@@ -445,6 +458,7 @@ def create_app(config: AppConfig, store: Store,
             "workspace": workspace,
             "opencode_model": model_spec,
             "opencode_agent": agent_name,
+            "external_directory_allow": external_dirs,
             "max_rounds": max_rounds,
             "timeout": parent.metadata.get("timeout"),
             "read_only": read_only,
