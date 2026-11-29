@@ -596,7 +596,8 @@ async def run_collaboration(conversation: Conversation, *,
                             workspace: str | None = None,
                             read_only: bool = False,
                             verification_excludes: list[str] | None = None,
-                            verification_limits: dict[str, Any] | None = None) -> dict[str, Any]:
+                            verification_limits: dict[str, Any] | None = None,
+                            inherited_context: str | None = None) -> dict[str, Any]:
     """结构化流程：分析 -> 执行 -> 结构化审查；支持从持久化检查点继续。"""
     reviewer = reviewer or planner
     workflow = conversation.get_workflow()
@@ -665,6 +666,14 @@ async def run_collaboration(conversation: Conversation, *,
             "代码就在该目录；用户说“检查代码/审查项目”时，"
             "不要要求用户粘贴代码或等待补充，直接在该目录检查。\n"
         )
+    inherited_block = ""
+    if inherited_context:
+        inherited_block = (
+            "【上一次交付物（可继承）】\n"
+            "以下内容来自同一工作区上一次运行，仅作为继续改进的参考；"
+            "不要盲从，仍须以当前工作区的实际检查结果为准。\n"
+            f"{inherited_context.strip()[:12000]}\n"
+        )
     conversation.save_workflow(
         workflow, event_type="workflow_resumed" if resuming else "workflow_created",
     )
@@ -683,6 +692,7 @@ async def run_collaboration(conversation: Conversation, *,
                 "你是需求分析与方案设计者。请针对下面的协作任务形成可执行的任务方案。\n"
                 f"任务：{workflow.get('goal') or goal}\n"
                 f"{workspace_context}"
+                f"{inherited_block}"
                 "要求：\n"
                 "- 你无法访问文件系统或执行命令，不要猜测仓库内容，也不要假设 README/代码现状；\n"
                 "- 但执行者可以访问上述工作目录；检查代码任务应在方案中明确要求执行者在"
@@ -745,6 +755,7 @@ async def run_collaboration(conversation: Conversation, *,
                     worker,
                     "你是任务执行者。请严格依据任务方案完成工作。\n"
                     f"{workspace_context}{resume_note}"
+                    f"{inherited_block}"
                     "涉及代码检查/修改时，直接在工作目录使用工具（读取文件、rg、git 等），"
                     "不要等待用户粘贴代码；只有方案明确不涉及代码时才直接给出文本结果。\n"
                     "如果方案包含对仓库现状的断言，必须先实际读取/执行验证，以工具结果为准。\n"
@@ -815,6 +826,7 @@ async def run_collaboration(conversation: Conversation, *,
                 reviewer,
                 "你是审查者。请结合任务方案与执行结果进行审查。\n"
                 f"{workspace_context}"
+                f"{inherited_block}"
                 f"{verification_text}"
                 "只检查执行结果是否满足既定方案，不要提出方案之外的新要求；"
                 "若满足方案且证据充分，应判定 approved。方案中对仓库现状的断言不一定为真，"

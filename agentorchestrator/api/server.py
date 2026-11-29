@@ -16,6 +16,12 @@ from pydantic import BaseModel, Field
 from ..adapters import build_adapters
 from ..adapters.base import AdapterError, AdapterTimeout
 from ..config import AppConfig
+from ..deliverables import (
+    deliverable_path,
+    find_latest_deliverable,
+    read_deliverable,
+    render_deliverable,
+)
 from ..orchestrator.engine import Conversation, run_collaboration
 from ..messaging.schema import RunPhase, RunStatus
 from ..permissions import PermissionBroker
@@ -37,6 +43,7 @@ class StartRunRequest(BaseModel):
     opencode_directory: str | None = None
     opencode_agent: str | None = None
     external_directory_allow: list[str] = Field(default_factory=list)
+    inherit_deliverable: bool = False
 
 
 class ResumeRequest(BaseModel):
@@ -316,6 +323,13 @@ def create_app(config: AppConfig, store: Store,
                 raise HTTPException(400, f"OpenCode 工作目录不存在：{payload.opencode_directory}")
             directory = str(candidate.resolve())
         external_dirs = [item.strip() for item in payload.external_directory_allow if item.strip()]
+        inherited = (
+            find_latest_deliverable(store, directory)
+            if payload.inherit_deliverable else None
+        )
+        inherited_run_id = inherited[0].run_id if inherited else None
+        inherited_path = str(inherited[1]) if inherited else None
+        inherited_context = inherited[2] if inherited else None
 
         adapters = build_adapters(cfg)
         _apply_opencode_overrides(adapters, payload.opencode_model, directory,
@@ -338,6 +352,10 @@ def create_app(config: AppConfig, store: Store,
             "opencode_model": payload.opencode_model,
             "opencode_agent": payload.opencode_agent,
             "external_directory_allow": external_dirs,
+            "inherit_deliverable": payload.inherit_deliverable,
+            "inherited_from_run_id": inherited_run_id,
+            "inherited_deliverable_path": inherited_path,
+            "deliverable_path": str(deliverable_path(store, conversation.run_id, directory)),
             "max_rounds": payload.max_rounds,
             "timeout": payload.timeout,
             "read_only": payload.opencode_agent == "plan",
@@ -355,11 +373,16 @@ def create_app(config: AppConfig, store: Store,
                     read_only=payload.opencode_agent == "plan",
                     verification_excludes=cfg.verification.exclude_dirs,
                     verification_limits=cfg.verification.model_dump(exclude={"exclude_dirs"}),
+                    inherited_context=inherited_context,
                 )
             except Exception as exc:  # noqa: BLE001 - 记录到 UI
                 handle.error = f"{type(exc).__name__}: {exc}"
                 log.exception("run %s failed", handle.run_id)
             finally:
+                try:
+                    render_deliverable(store, handle.run_id)
+                except Exception:  # noqa: BLE001 - 交付物失败不影响 run 状态
+                    log.warning("生成 run %s 交付物失败", handle.run_id, exc_info=True)
                 await conversation.close()
 
         handle.task = asyncio.create_task(runner(), name=f"run-{handle.run_id}")
@@ -459,6 +482,10 @@ def create_app(config: AppConfig, store: Store,
             "opencode_model": model_spec,
             "opencode_agent": agent_name,
             "external_directory_allow": external_dirs,
+            "inherit_deliverable": bool(parent.metadata.get("inherit_deliverable")),
+            "inherited_from_run_id": parent.metadata.get("inherited_from_run_id"),
+            "inherited_deliverable_path": parent.metadata.get("inherited_deliverable_path"),
+            "deliverable_path": str(deliverable_path(store, conversation.run_id, workspace)),
             "max_rounds": max_rounds,
             "timeout": parent.metadata.get("timeout"),
             "read_only": read_only,
@@ -466,6 +493,10 @@ def create_app(config: AppConfig, store: Store,
         }
         store.update_run(conversation.run_id, metadata=metadata)
         conversation._refresh()
+        inherited_context = (
+            read_deliverable(parent.metadata.get("inherited_deliverable_path"))
+            if parent.metadata.get("inherited_deliverable_path") else None
+        )
 
         handle = RunHandle(run_id=conversation.run_id, conversation=conversation)
         request.app.state.handles[handle.run_id] = handle
@@ -480,11 +511,16 @@ def create_app(config: AppConfig, store: Store,
                     workspace=workspace, read_only=read_only,
                     verification_excludes=cfg.verification.exclude_dirs,
                     verification_limits=cfg.verification.model_dump(exclude={"exclude_dirs"}),
+                    inherited_context=inherited_context,
                 )
             except Exception as exc:  # noqa: BLE001
                 handle.error = f"{type(exc).__name__}: {exc}"
                 log.exception("continued run %s failed", handle.run_id)
             finally:
+                try:
+                    render_deliverable(store, handle.run_id)
+                except Exception:  # noqa: BLE001
+                    log.warning("生成 run %s 交付物失败", handle.run_id, exc_info=True)
                 await conversation.close()
 
         handle.task = asyncio.create_task(runner(), name=f"run-{handle.run_id}")

@@ -14,6 +14,7 @@ from .adapters.base import AdapterError, HealthStatus
 from .adapters.mock import MockAdapter
 from .auth import WorkBuddyAuth
 from .config import AppConfig, MockSettings, load_config
+from .deliverables import render_deliverable
 from .orchestrator.engine import Conversation, format_transcript, run_collaboration
 from .storage.database import Store
 
@@ -149,6 +150,10 @@ async def _cmd_run(_config: AppConfig, adapters: dict[str, AgentAdapter],
         print(format_transcript(conversation.transcript()))
         return 0 if result["approved"] else 1
     finally:
+        try:
+            render_deliverable(store, conversation.run_id)
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning("生成交付物失败", exc_info=True)
         await conversation.close()
 
 
@@ -273,6 +278,10 @@ async def _cmd_demo(args: argparse.Namespace) -> int:
         print(f"\nSQLite: {store.path.resolve()}")
         return 0
     finally:
+        try:
+            render_deliverable(store, conversation.run_id)
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning("生成交付物失败", exc_info=True)
         await conversation.close()
         store.close()
 

@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.13.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.14.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -296,6 +296,25 @@ opencode:
     - D:/scratch
 ```
 
+### 交付物与继承
+
+每个 run 结束时，协调器都会生成一份 md 交付物：
+
+```text
+data/deliverables/<workspace-hash>/<run_id>.md
+```
+
+内容包括目标、方案、执行结果、审查结果、工作区验证和继承来源。交付物路径写入
+`run.metadata.deliverable_path`，在 UI 运行详情中显示。
+
+启动表单可勾选「继承同工作区上一次的 md 交付物」：
+
+- 默认关闭；
+- 只读取同工作区最近一个可读的 md 交付物；
+- 截断后注入 Planner / Worker / Reviewer 的提示词；
+- 不继承完整聊天记录、旧 session 或未写入 md 的推理；
+- 继承来源记录为 `inherited_from_run_id` / `inherited_deliverable_path`。
+
 ## 接入 WorkBuddy
 
 ### 个人开发者：桌面端本地 IPC（实验性，无需 OAuth）
@@ -396,7 +415,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 109 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 111 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

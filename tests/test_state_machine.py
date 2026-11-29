@@ -196,6 +196,29 @@ def test_wait_unknown_continues_without_resending(store: Store) -> None:
     assert reply is not None and reply.content == "继续等待收到的回复"
 
 
+def test_workflow_injects_inherited_deliverable(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["方案"])
+    worker = ScriptedAdapter("worker", ["完成"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="继承交付物",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="继承交付物",
+        inherited_context="【历史交付物内容】",
+    ))
+
+    assert result["approved"] is True
+    assert "【历史交付物内容】" in planner.calls[0]
+    assert "【历史交付物内容】" in worker.calls[0]
+    assert "【历史交付物内容】" in reviewer.calls[0]
+
+
 def test_unstarted_message_is_not_resent_by_default(store: Store) -> None:
     adapter = MockAdapter("worker", MockSettings(role="worker"))
     conversation = Conversation(store, {"worker": adapter}, goal="recover")

@@ -156,6 +156,15 @@
           <div class="muted" style="margin-top:6px">工作区和系统临时目录已自动允许；这里填写参考仓库等额外路径，避免每次弹权限。</div>
         </div>
       </div>
+      <div class="row" style="grid-template-columns: 1fr">
+        <div>
+          <label style="display:flex;align-items:center;gap:8px;text-transform:none">
+            <input id="inheritDeliverable" type="checkbox" style="width:auto">
+            继承同工作区上一次的 md 交付物
+          </label>
+          <div class="muted" style="margin-top:4px">默认关闭；开启后会把上一次交付物作为参考注入本次 Planner/Worker/Reviewer。</div>
+        </div>
+      </div>
       <div class="row" style="grid-template-columns: 1fr 1fr">
         <div>
           <label>OpenCode 模型</label>
@@ -348,6 +357,7 @@ async function startRun() {
   setError("");
   const externalDirs = parseExternalDirs();
   localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());
+  localStorage.setItem("inheritDeliverable", $("inheritDeliverable").checked ? "1" : "0");
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -361,6 +371,7 @@ async function startRun() {
       opencode_directory: $("opencodeDirectory").value.trim() || null,
       opencode_agent: $("opencodeAgent").value || null,
       external_directory_allow: externalDirs,
+      inherit_deliverable: $("inheritDeliverable").checked,
       max_rounds: Number($("maxRounds").value) || 2,
       timeout: Number($("timeout").value) || 3600,
     };
@@ -419,6 +430,12 @@ function renderRun(data) {
   $("runMeta").innerHTML = `${badge(status)} ${badge(phase)} <span class="muted">${esc(run.run_id || "")}</span>`;
   if (run.goal) {
     $("runMeta").innerHTML += `<div class="muted" style="margin-top:6px;max-width:700px">${esc(run.goal)}</div>`;
+  }
+  const deliverable = run.metadata && run.metadata.deliverable_path;
+  if (deliverable) {
+    const inherited = run.metadata.inherited_from_run_id
+      ? `；继承自 ${run.metadata.inherited_from_run_id}` : "";
+    $("runMeta").innerHTML += `<div class="muted" style="margin-top:4px;word-break:break-all">交付物：${esc(deliverable)}${esc(inherited)}</div>`;
   }
   renderReview(run, data);
   renderError(data);
@@ -739,6 +756,7 @@ function bindTabs() {
 async function boot() {
   bindTabs();
   $("externalAllow").value = localStorage.getItem("externalAllowDirs") || "";
+  $("inheritDeliverable").checked = localStorage.getItem("inheritDeliverable") === "1";
   $("startBtn").addEventListener("click", startRun);
   $("healthBtn").addEventListener("click", checkHealth);
   try {

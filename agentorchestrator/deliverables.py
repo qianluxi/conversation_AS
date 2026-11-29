@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .messaging.schema import TERMINAL_STATUSES
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _workspace_key(workspace: str | None) -> str:
+    if not workspace:
+        return "default"
+    normalized = os.path.normcase(os.path.realpath(workspace))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
+    return store.path.parent / "deliverables" / _workspace_key(workspace) / f"{run_id}.md"
+
+
+def read_deliverable(path: str | Path, limit: int = 20000) -> str:
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    if len(text) > limit:
+        return text[:limit] + "\n\n…（交付物过长，已截断）\n"
+    return text
+
+
+def find_latest_deliverable(
+    store: Any, workspace: str | None, *, exclude_run_id: str | None = None,
+) -> tuple[Any, Path, str] | None:
+    """返回同工作区最近一个可直接读取的 md 交付物。"""
+    desired = _workspace_key(workspace)
+    for run in store.list_runs(limit=100):
+        if run.run_id == exclude_run_id:
+            continue
+        if run.status not in TERMINAL_STATUSES:
+            continue
+        metadata = run.metadata or {}
+        if _workspace_key(metadata.get("workspace")) != desired:
+            continue
+        path = Path(str(metadata.get("deliverable_path") or "")) if metadata.get("deliverable_path") else None
+        if path is None or not path.is_file():
+            path = deliverable_path(store, run.run_id, workspace)
+        text = read_deliverable(path)
+        if text:
+            return run, path, text
+    return None
+
+
+def _section(value: Any, empty: str = "（无）") -> str:
+    if value is None:
+        return empty
+    if isinstance(value, str):
+        return value.strip() or empty
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def render_deliverable(store: Any, run_id: str) -> Path:
+    """为一次 run 生成/刷新 md 交付物，并写回 run.metadata。"""
+    run = store.get_run(run_id)
+    if run is None:
+        raise KeyError(f"未知 run_id: {run_id}")
+    metadata = dict(run.metadata or {})
+    workspace = metadata.get("workspace")
+    workflow = dict(metadata.get("workflow") or {})
+    messages = store.list_messages(run_id)
+    steps = store.list_steps(run_id)
+
+    worker_name = metadata.get("worker") or "worker"
+    plan = str(workflow.get("plan") or "")
+    work = ""
+    for message in messages:
+        if message.from_agent == worker_name and message.reply_to and message.content:
+            work = message.content
+    if not work:
+        work = str(workflow.get("work") or "")
+    review = str(workflow.get("review") or "")
+    review_result = workflow.get("review_result") or metadata.get("review")
+
+    verification = workflow.get("verification") or {}
+    before = verification.get("before") or {}
+    after = verification.get("after") or {}
+    verify_lines = [
+        f"- 工作区：`{workspace or '未指定'}`",
+        f"- 是否发生变化：`{verification.get('changed')}`",
+    ]
+    for label, snapshot in (("执行前", before), ("执行后", after)):
+        if snapshot:
+            verify_lines.append(
+                f"- {label}：available={snapshot.get('available')}，"
+                f"files={snapshot.get('files', 0)}，bytes={snapshot.get('bytes', 0)}，"
+                f"reason={snapshot.get('reason') or '无'}"
+            )
+
+    inherited_from = metadata.get("inherited_from_run_id")
+    inherited_path = metadata.get("inherited_deliverable_path")
+    step_lines = [
+        f"- {step.role}: `{step.state.value}` "
+        f"({step.started_at.isoformat() if step.started_at else '?'} → "
+        f"{step.finished_at.isoformat() if step.finished_at else '?'})"
+        for step in steps
+    ]
+
+    lines = [
+        f"# 任务交付物：{run_id}",
+        "",
+        f"- 目标：{run.goal or '（无）'}",
+        f"- 状态：`{run.status.value}` / `{run.phase.value}`",
+        f"- 工作区：`{workspace or '未指定'}`",
+        f"- 创建时间：{run.created_at.isoformat()}",
+        f"- 更新时间：{run.updated_at.isoformat()}",
+        f"- 生成时间：{_utc_now()}",
+    ]
+    if inherited_from:
+        lines.append(f"- 继承自：`{inherited_from}`")
+    if inherited_path:
+        lines.append(f"- 继承文件：`{inherited_path}`")
+    lines += [
+        "",
+        "## 步骤",
+        "",
+        "\n".join(step_lines) if step_lines else "（无）",
+        "",
+        "## 任务方案",
+        "",
+        _section(plan),
+        "",
+        "## 执行结果",
+        "",
+        _section(work),
+        "",
+        "## 审查结果",
+        "",
+        _section(review),
+        "",
+        "### 结构化审查",
+        "",
+        "```json",
+        _section(review_result),
+        "```",
+        "",
+        "## 工作区验证",
+        "",
+        "\n".join(verify_lines),
+        "",
+    ]
+
+    path = deliverable_path(store, run_id, workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text("\n".join(lines), encoding="utf-8")
+    temp.replace(path)
+
+    metadata["deliverable_path"] = str(path)
+    metadata["deliverable_generated_at"] = _utc_now()
+    store.update_run(run_id, metadata=metadata)
+    return path

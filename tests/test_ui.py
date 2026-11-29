@@ -42,6 +42,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "需要工具授权" in page.text
             assert "继续等待" in page.text
             assert "额外允许的外部目录" in page.text
+            assert "继承同工作区上一次的 md 交付物" in page.text
             assert client.get("/api/permissions").json() == []
             assert client.post(
                 "/api/permissions/not-found", json={"decision": "deny"}
@@ -79,6 +80,8 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert data["run"]["metadata"]["external_directory_allow"] == [
                 "F:/PyProjects/saltline"
             ]
+            deliverable = data["run"]["metadata"].get("deliverable_path")
+            assert deliverable and Path(deliverable).is_file()
             assert "执行完成" in data["final_output"]
             assert any(message["from_agent"] == "worker" for message in data["messages"])
             assert data["steps"] and all(step["state"] == "completed" for step in data["steps"])

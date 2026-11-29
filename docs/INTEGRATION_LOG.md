@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.13.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.14.0 |
 
 ## OpenCode
 
@@ -82,6 +82,9 @@
 - 0.13.1：修复 OpenCode 401。`start.bat` 在 4097 已运行时不再用外部环境变量覆盖
   `data/opencode-password.txt`，并校验 4097 健康状态；密码不一致时提示重启
   OpenCode 窗口/UI。
+- 0.14.0：增加 md 交付物与继承。每次 run 结束生成
+  `data/deliverables/<workspace-hash>/<run_id>.md`；启动时可选择继承同工作区上一次
+  交付物，并把内容注入 Planner/Worker/Reviewer。继承只限 md，不共享完整对话。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
