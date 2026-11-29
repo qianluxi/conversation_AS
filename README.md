@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.14.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.15.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -331,6 +331,10 @@ agents:
     model: auto
 ```
 
+Web UI 的「WorkBuddy 模型（Planner / Reviewer）」会读取桌面端
+`/v2/enterprises/personal/models` 的 CLI 模型列表，并按 run 选择；未选择时使用
+配置中的 `model`（默认 `auto`）。模型列表与桌面端登录账号/版本相关。
+
 ```powershell
 # WorkBuddy 桌面端保持运行并已登录
 python -m agentorchestrator health
@@ -416,7 +420,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 112 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 113 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

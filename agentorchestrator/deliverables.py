@@ -119,6 +119,9 @@ def render_deliverable(store: Any, run_id: str) -> Path:
         f"- 目标：{run.goal or '（无）'}",
         f"- 状态：`{run.status.value}` / `{run.phase.value}`",
         f"- 工作区：`{workspace or '未指定'}`",
+        f"- OpenCode 模型：`{metadata.get('opencode_model') or '配置默认'}`"
+        f"（角色：`{metadata.get('opencode_agent') or '配置默认'}`）",
+        f"- WorkBuddy 模型：`{metadata.get('workbuddy_model') or '配置默认'}`",
         f"- 创建时间：{run.created_at.isoformat()}",
         f"- 更新时间：{run.updated_at.isoformat()}",
         f"- 生成时间：{_utc_now()}",

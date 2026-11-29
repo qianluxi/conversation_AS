@@ -195,6 +195,10 @@ agents:
     history_limit: 20
 ```
 
+Web UI 会读取 WorkBuddy 桌面端当前账号的模型列表，提供「WorkBuddy 模型
+（Planner / Reviewer）」下拉框；选择只对当前 run 生效并写入 run 元数据。未选择时
+使用配置中的 `model`。
+
 ```powershell
 python -m agentorchestrator --config config.yaml health
 python -m agentorchestrator --config config.yaml send --agent workbuddy --text "只回复 OK"

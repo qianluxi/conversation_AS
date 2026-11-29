@@ -180,6 +180,13 @@
           <div class="muted" style="margin-top:6px">只检查代码请用 plan；需要修改再切换到 build。</div>
         </div>
       </div>
+      <div class="row" style="grid-template-columns: 1fr">
+        <div>
+          <label>WorkBuddy 模型（Planner / Reviewer）</label>
+          <select id="workbuddyModel"></select>
+          <div id="workbuddyModelHint" class="muted" style="margin-top:6px"></div>
+        </div>
+      </div>
       <div class="row-2">
         <div><label>最大轮数</label><input id="maxRounds" type="number" value="2" min="1" max="10"></div>
         <div><label>单次 Agent 响应超时（秒）</label><input id="timeout" type="number" value="3600" min="30" max="7200"></div>
@@ -323,6 +330,29 @@ async function loadModels() {
   }
 }
 
+async function loadWorkBuddyModels() {
+  const select = $("workbuddyModel");
+  const hint = $("workbuddyModelHint");
+  try {
+    const data = await api("/api/workbuddy/models");
+    const models = data.models || [];
+    if (!models.length) throw new Error("没有返回模型");
+    select.innerHTML = models.map(item => {
+      const label = `${item.name}${item.default ? "（默认）" : ""}`;
+      return `<option value="${esc(item.id)}">${esc(label)}</option>`;
+    }).join("");
+    const saved = localStorage.getItem("workbuddyModel");
+    const target = saved || data.current || "auto";
+    if ([...select.options].some(option => option.value === target)) {
+      select.value = target;
+    }
+    hint.textContent = "Planner 和 Reviewer 共用此 WorkBuddy 模型。";
+  } catch (error) {
+    select.innerHTML = `<option value="auto">auto</option>`;
+    hint.textContent = `无法读取 WorkBuddy 模型列表：${error.message}`;
+  }
+}
+
 async function checkHealth() {
   const button = $("healthBtn");
   button.disabled = true;
@@ -358,6 +388,7 @@ async function startRun() {
   const externalDirs = parseExternalDirs();
   localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());
   localStorage.setItem("inheritDeliverable", $("inheritDeliverable").checked ? "1" : "0");
+  localStorage.setItem("workbuddyModel", $("workbuddyModel").value || "auto");
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -370,6 +401,7 @@ async function startRun() {
       opencode_model: $("opencodeModel").value || null,
       opencode_directory: $("opencodeDirectory").value.trim() || null,
       opencode_agent: $("opencodeAgent").value || null,
+      workbuddy_model: $("workbuddyModel").value || null,
       external_directory_allow: externalDirs,
       inherit_deliverable: $("inheritDeliverable").checked,
       max_rounds: Number($("maxRounds").value) || 2,
@@ -436,6 +468,10 @@ function renderRun(data) {
     const inherited = run.metadata.inherited_from_run_id
       ? `；继承自 ${run.metadata.inherited_from_run_id}` : "";
     $("runMeta").innerHTML += `<div class="muted" style="margin-top:4px;word-break:break-all">交付物：${esc(deliverable)}${esc(inherited)}</div>`;
+  }
+  const wbModel = run.metadata && run.metadata.workbuddy_model;
+  if (wbModel) {
+    $("runMeta").innerHTML += `<div class="muted" style="margin-top:2px">WorkBuddy 模型：${esc(wbModel)}</div>`;
   }
   renderReview(run, data);
   renderError(data);
@@ -762,6 +798,7 @@ async function boot() {
   try {
     await loadAgents();
     await loadModels();
+    await loadWorkBuddyModels();
     loadHistory();
     loadPending();
     checkHealth();

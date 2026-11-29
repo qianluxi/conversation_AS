@@ -177,6 +177,53 @@ class WorkBuddyIpcAdapter(AgentAdapter):
 
     # ---- health / session -------------------------------------------------
 
+    async def list_models(self) -> dict[str, Any]:
+        """读取 WorkBuddy 桌面端当前账号可用的 CLI 模型列表。"""
+        if self._chat_fn is not None:
+            return {
+                "models": [{"id": self.settings.model, "name": self.settings.model}],
+                "current": self.settings.model,
+            }
+        result = await self._invoke(
+            {"method": "GET", "path": "/v2/enterprises/personal/models"}, 20,
+        )
+        status = int(result.get("status") or 0)
+        raw = result.get("body_b64") or b""
+        try:
+            text = base64.b64decode(raw).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if status >= 400:
+            raise AdapterRemoteError(
+                f"WorkBuddy 模型列表返回 {status}: {text[:300]}", status_code=status,
+            )
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise AdapterRemoteError("WorkBuddy 模型列表不是合法 JSON") from exc
+        data = payload.get("data") or {}
+        all_models = data.get("models") or []
+        cli_models: set[str] | None = None
+        for agent in data.get("agents") or []:
+            if agent.get("name") == "cli":
+                cli_models = set(agent.get("models") or [])
+                break
+        items: list[dict[str, Any]] = []
+        for model in all_models:
+            model_id = str(model.get("id") or "")
+            if not model_id:
+                continue
+            if cli_models is not None and model_id not in cli_models:
+                continue
+            items.append({
+                "id": model_id,
+                "name": model.get("name") or model_id,
+                "description": model.get("descriptionZh") or model.get("descriptionEn") or "",
+                "default": bool(model.get("isDefault")),
+                "vendor": model.get("vendor"),
+            })
+        return {"models": items, "current": self.settings.model}
+
     async def health_check(self) -> HealthStatus:
         if self._chat_fn is not None:
             return HealthStatus(True, "workbuddy_ipc（测试 chat_fn）")

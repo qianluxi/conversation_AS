@@ -42,6 +42,7 @@ class StartRunRequest(BaseModel):
     opencode_model: str | None = None
     opencode_directory: str | None = None
     opencode_agent: str | None = None
+    workbuddy_model: str | None = None
     external_directory_allow: list[str] = Field(default_factory=list)
     inherit_deliverable: bool = False
 
@@ -128,6 +129,17 @@ def _apply_opencode_overrides(adapters: dict[str, Any], spec: str | None,
                     [*configured, *external_dirs]
                 ))
             adapter.settings = adapter.settings.model_copy(update=adapter_updates)
+
+
+def _apply_workbuddy_overrides(adapters: dict[str, Any], model: str | None) -> None:
+    if not model:
+        return
+    for adapter in adapters.values():
+        if getattr(adapter, "kind", "") != "workbuddy_ipc":
+            continue
+        settings = getattr(adapter, "settings", None)
+        if settings is not None and hasattr(settings, "model"):
+            adapter.settings = settings.model_copy(update={"model": model})
 
 
 def _derive_workflow(store: Store, run: Any) -> dict[str, Any]:
@@ -301,6 +313,32 @@ def create_app(config: AppConfig, store: Store,
 
     # ---- runs -------------------------------------------------------------
 
+    @app.get("/api/workbuddy/models")
+    async def workbuddy_models(request: Request, agent: str | None = None) -> dict[str, Any]:
+        cfg: AppConfig = request.app.state.config
+        adapters = build_adapters(cfg)
+        try:
+            candidates = [
+                (name, adapter) for name, adapter in adapters.items()
+                if getattr(adapter, "kind", "") == "workbuddy_ipc"
+                and (agent is None or name == agent)
+                and hasattr(adapter, "list_models")
+            ]
+            if not candidates:
+                raise HTTPException(400, "配置中没有可用的 workbuddy_ipc agent")
+            name, adapter = candidates[0]
+            try:
+                data = await adapter.list_models()
+            except AdapterError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            return {"agent": name, **data}
+        finally:
+            for adapter in adapters.values():
+                try:
+                    await adapter.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+
     @app.get("/api/runs")
     async def list_runs(request: Request, limit: int = 20) -> list[dict[str, Any]]:
         cfg: AppConfig = request.app.state.config
@@ -334,6 +372,7 @@ def create_app(config: AppConfig, store: Store,
         adapters = build_adapters(cfg)
         _apply_opencode_overrides(adapters, payload.opencode_model, directory,
                                   payload.opencode_agent, external_dirs)
+        _apply_workbuddy_overrides(adapters, payload.workbuddy_model)
         try:
             conversation = Conversation(store, adapters, goal=payload.goal)
         except Exception:
@@ -351,6 +390,7 @@ def create_app(config: AppConfig, store: Store,
             "workspace": directory,
             "opencode_model": payload.opencode_model,
             "opencode_agent": payload.opencode_agent,
+            "workbuddy_model": payload.workbuddy_model,
             "external_directory_allow": external_dirs,
             "inherit_deliverable": payload.inherit_deliverable,
             "inherited_from_run_id": inherited_run_id,
@@ -444,6 +484,8 @@ def create_app(config: AppConfig, store: Store,
                 except Exception as exc:  # noqa: BLE001 - 推断失败则用配置默认
                     log.warning("无法从父 run 会话推断模型/角色：%s", exc)
         _apply_opencode_overrides(adapters, model_spec, workspace, agent_name)
+        workbuddy_model = parent.metadata.get("workbuddy_model")
+        _apply_workbuddy_overrides(adapters, workbuddy_model)
         external_dirs = list(parent.metadata.get("external_directory_allow") or [])
         if external_dirs:
             _apply_opencode_overrides(adapters, None, None, None, external_dirs)
@@ -481,6 +523,7 @@ def create_app(config: AppConfig, store: Store,
             "workspace": workspace,
             "opencode_model": model_spec,
             "opencode_agent": agent_name,
+            "workbuddy_model": workbuddy_model,
             "external_directory_allow": external_dirs,
             "inherit_deliverable": bool(parent.metadata.get("inherit_deliverable")),
             "inherited_from_run_id": parent.metadata.get("inherited_from_run_id"),

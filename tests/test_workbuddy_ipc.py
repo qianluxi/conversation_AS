@@ -56,3 +56,31 @@ def test_ipc_adapter_keeps_per_session_history() -> None:
     assert fake.calls[1][2]["content"] == "第二个问题"
     # 新 run 的会话不应看到 run1 的历史
     assert fake.calls[2] == [{"role": "user", "content": "新会话"}]
+
+def test_ipc_list_models_filters_cli_models() -> None:
+    import base64
+    import json
+
+    settings = WorkBuddyIpcSettings()
+    adapter = WorkBuddyIpcAdapter("workbuddy", settings)
+    payload = {
+        "code": 0,
+        "data": {
+            "agents": [{"name": "cli", "models": ["auto", "glm-5.4"]}],
+            "models": [
+                {"id": "auto", "name": "Auto", "isDefault": True},
+                {"id": "glm-5.4", "name": "GLM-5.4"},
+                {"id": "hidden", "name": "Hidden"},
+            ],
+        },
+    }
+    body = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+
+    async def fake_invoke(request, timeout):
+        return {"status": 200, "body_b64": body}
+
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+
+    result = run(adapter.list_models())
+    assert result["current"] == "auto"
+    assert [item["id"] for item in result["models"]] == ["auto", "glm-5.4"]

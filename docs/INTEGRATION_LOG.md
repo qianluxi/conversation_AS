@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.14.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.15.0 |
 
 ## OpenCode
 
@@ -88,6 +88,9 @@
 - 0.14.1：OpenCode 权限桥覆盖 `task` 子代理。通过 `/session/{id}` 的 parentID
   判断子会话归属，只处理当前 run 的会话；避免子代理访问外部目录时权限无人处理，
   主任务一直等到 3600s 超时。
+- 0.15.0：增加 WorkBuddy 模型选择。读取桌面端
+  `/v2/enterprises/personal/models` 的 CLI 模型列表，前端按 run 选择 Planner/
+  Reviewer 模型；写入 run 元数据，继续任务时复用。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

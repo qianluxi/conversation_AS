@@ -43,6 +43,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "继续等待" in page.text
             assert "额外允许的外部目录" in page.text
             assert "继承同工作区上一次的 md 交付物" in page.text
+            assert "WorkBuddy 模型（Planner / Reviewer）" in page.text
             assert client.get("/api/permissions").json() == []
             assert client.post(
                 "/api/permissions/not-found", json={"decision": "deny"}
@@ -62,6 +63,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
                 "worker": "worker",
                 "max_rounds": 1,
                 "timeout": 10,
+                "workbuddy_model": "hy4std",
                 "external_directory_allow": ["F:/PyProjects/saltline"],
             })
             assert response.status_code == 200
@@ -80,6 +82,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert data["run"]["metadata"]["external_directory_allow"] == [
                 "F:/PyProjects/saltline"
             ]
+            assert data["run"]["metadata"]["workbuddy_model"] == "hy4std"
             deliverable = data["run"]["metadata"].get("deliverable_path")
             assert deliverable and Path(deliverable).is_file()
             assert "执行完成" in data["final_output"]
