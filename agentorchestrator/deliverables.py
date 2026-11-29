@@ -22,7 +22,9 @@ def _workspace_key(workspace: str | None) -> str:
 
 
 def deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
-    return store.path.parent / "deliverables" / _workspace_key(workspace) / f"{run_id}.md"
+    return (
+        store.path.parent / "deliverables" / _workspace_key(workspace) / f"{run_id}.md"
+    ).resolve()
 
 
 def read_deliverable(path: str | Path, limit: int = 20000) -> str:
