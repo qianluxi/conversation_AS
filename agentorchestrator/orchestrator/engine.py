@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from ..adapters.base import (
@@ -589,6 +590,24 @@ class Conversation:
             await adapter.aclose()
 
 
+def _acceptance_error(workspace: str | None, requirements: dict[str, Any],
+                      changed: bool | None) -> str | None:
+    if requirements.get("require_code_change") and changed is not True:
+        return "任务要求修改代码，但协调器未检测到工作区代码变化"
+    if not workspace:
+        return None
+    for item in requirements.get("expected_files") or []:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = Path(workspace) / path
+        if not path.exists():
+            return f"缺少预期交付文件：{raw}"
+    return None
+
+
 async def _run_discussion(conversation: Conversation, *,
                            planner: str, discussant: str, goal: str,
                            workspace_context: str, inherited_block: str,
@@ -681,7 +700,8 @@ async def run_collaboration(conversation: Conversation, *,
                             discussion: bool = False,
                             discussant: str | None = None,
                             min_discussion_rounds: int = 2,
-                            max_discussion_rounds: int = 5) -> dict[str, Any]:
+                            max_discussion_rounds: int = 5,
+                            requirements: dict[str, Any] | None = None) -> dict[str, Any]:
     """结构化流程：分析 -> 执行 -> 结构化审查；支持从持久化检查点继续。"""
     reviewer = reviewer or planner
     workflow = conversation.get_workflow()
@@ -694,6 +714,7 @@ async def run_collaboration(conversation: Conversation, *,
             "issues": "", "notes": "", "review": "", "review_result": None,
             "read_only": read_only, "verification": None,
             "discussion": {"enabled": discussion, "rounds": 0, "converged": None},
+            "requirements": dict(requirements or {}),
             "created_at": utc_now().isoformat(),
         }
     else:
@@ -709,12 +730,15 @@ async def run_collaboration(conversation: Conversation, *,
         workflow.setdefault("verification", None)
         workflow.setdefault("discussion", {"enabled": discussion, "rounds": 0,
                                            "converged": None})
+        workflow.setdefault("requirements", dict(requirements or {}))
         workflow["goal"] = workflow.get("goal") or goal
         workflow["planner"] = workflow.get("planner") or planner
         workflow["worker"] = workflow.get("worker") or worker
         workflow["reviewer"] = workflow.get("reviewer") or reviewer
         workflow["max_rounds"] = int(workflow.get("max_rounds") or max_rounds)
         workflow["workspace"] = workflow.get("workspace") or workspace
+
+    requirements = dict(workflow.get("requirements") or {})
 
     discussion_state = dict(workflow.get("discussion") or {})
     discussion = bool(workflow.get("discussion", {}).get("enabled", discussion))
@@ -938,6 +962,28 @@ async def run_collaboration(conversation: Conversation, *,
                         "review": "",
                         "review_result": None,
                         "error": message,
+                    }
+                acceptance_error = _acceptance_error(
+                    workspace, requirements, changed,
+                )
+                if acceptance_error:
+                    workflow["stage"] = "failed"
+                    workflow["error"] = acceptance_error
+                    conversation.save_workflow(
+                        workflow, event_type="workflow_acceptance_failed",
+                    )
+                    conversation.finish(
+                        RunStatus.FAILED, RunPhase.FAILED,
+                        {**metadata, "approved": False, "rounds": round_no,
+                         "reason": "acceptance_failed",
+                         "acceptance_error": acceptance_error,
+                         "verification": workflow.get("verification")},
+                    )
+                    return {
+                        "run_id": conversation.run_id, "approved": False,
+                        "rounds": round_no, "plan": plan, "work": work_text,
+                        "review": "", "review_result": None,
+                        "error": acceptance_error,
                     }
                 stage = "review"
 

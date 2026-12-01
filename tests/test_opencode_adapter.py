@@ -530,3 +530,21 @@ def test_subagent_permission_is_handled_by_parent_run(tmp_path: Path) -> None:
             assert state["reply"] == {"reply": "once"}
 
     run(scenario())
+
+def test_autonomy_profile_controls_bash_permission() -> None:
+    adapter = OpenCodeAdapter("oc", _settings())
+    adapter.autonomy_profile = "workspace"
+    assert adapter._permission_decision(
+        "bash", [], {"command": "node --test tests/controls.test.mjs"},
+    ) == "allow"
+    assert adapter._permission_decision(
+        "bash", [], {"command": "Remove-Item -Recurse F:\\data"},
+    ) == "ask"
+    adapter.autonomy_profile = "full"
+    assert adapter._permission_decision(
+        "bash", [], {"command": "Remove-Item -Recurse F:\\data"},
+    ) == "allow"
+    adapter.autonomy_profile = "supervised"
+    assert adapter._permission_decision(
+        "bash", [], {"command": "node --test"},
+    ) == "ask"

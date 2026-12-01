@@ -219,6 +219,28 @@ def test_workflow_injects_inherited_deliverable(store: Store) -> None:
     assert "【历史交付物内容】" in reviewer.calls[0]
 
 
+def test_required_code_change_is_checked_independently(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["方案"])
+    worker = ScriptedAdapter("worker", ["只输出文字，没有改代码"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="必须改代码",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="必须改代码",
+        requirements={"require_code_change": True},
+    ))
+
+    assert result["approved"] is False
+    assert "未检测到工作区代码变化" in result["error"]
+    assert reviewer.calls == []
+
+
 def test_discussion_phase_builds_contract_and_worker_executes(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["初始方案", "实施契约"])

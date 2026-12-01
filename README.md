@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.16.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.17.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -169,6 +169,23 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 讨论完成后生成 `ImplementationContract`，作为 Worker 的执行依据；
 - Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施 + 审查返工；
 - 讨论会话始终使用 `plan` 只读模式，Worker 默认 `build`。
+
+### 3.3 自治级别与独立验收
+
+前端可选择自治级别：
+
+- `supervised`：读自动，写/测试/网络/执行需确认，删除/安装拒绝；
+- `workspace`：工作区读写、测试和白名单命令自动放行；网络/安装需确认，删除拒绝；
+- `full`：高自治，仍建议限定工作区。
+
+独立验收条件由协调器检查，不依赖模型自述：
+
+- 「必须产生代码改动」：要求实现时，工作区快照未变化则直接失败；
+- 「预期交付文件」：每行一个相对/绝对路径，执行后必须存在；
+- 交付物 md 仍会生成，但它是运行报告，不等同于业务产物。
+
+讨论记录保存在 workflow 和消息中；运行详情新增「双 Agent 讨论」卡片，显示轮数、
+是否收敛和 ImplementationContract。
 
 ### 4. 原子完成，消除回复丢失窗口
 
@@ -434,7 +451,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 115 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 117 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

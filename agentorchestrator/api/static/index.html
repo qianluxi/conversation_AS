@@ -178,6 +178,18 @@
       </div>
       <div class="row" style="grid-template-columns: 1fr 1fr">
         <div>
+          <label style="display:flex;align-items:center;gap:8px;text-transform:none">
+            <input id="requireCodeChange" type="checkbox" style="width:auto">
+            必须产生代码改动（协调器独立验收）
+          </label>
+        </div>
+        <div>
+          <label>预期交付文件（每行一个，可留空）</label>
+          <input id="expectedFiles" type="text" placeholder="例如 docs/track-plan.md, tracks.mjs">
+        </div>
+      </div>
+      <div class="row" style="grid-template-columns: 1fr 1fr">
+        <div>
           <label>OpenCode 模型</label>
           <select id="opencodeModel"></select>
           <div id="modelHint" class="muted" style="margin-top:6px"></div>
@@ -196,6 +208,17 @@
           <label>WorkBuddy 模型（Planner / Reviewer）</label>
           <select id="workbuddyModel"></select>
           <div id="workbuddyModelHint" class="muted" style="margin-top:6px"></div>
+        </div>
+      </div>
+      <div class="row" style="grid-template-columns: 1fr">
+        <div>
+          <label>自治级别</label>
+          <select id="autonomyProfile">
+            <option value="supervised">supervised（逐步审批，最保守）</option>
+            <option value="workspace" selected>workspace（工作区内自动，危险操作审批）</option>
+            <option value="full">full（高自治，仍建议限定工作区）</option>
+          </select>
+          <div class="muted" style="margin-top:6px">workspace：读写工作区、运行白名单测试命令自动放行；安装/外网/删除等仍受限。</div>
         </div>
       </div>
       <div class="row-2">
@@ -229,6 +252,7 @@
       <div id="runError"></div>
       <div id="continueBar"></div>
       <div id="permissions"></div>
+      <div id="discussion"></div>
       <div id="verification"></div>
       <div id="finalOutput"></div>
       <div id="review"></div>
@@ -391,6 +415,13 @@ function parseExternalDirs() {
     .filter(Boolean);
 }
 
+function parseExpectedFiles() {
+  return $("expectedFiles").value
+    .split(/\r?\n|,/)
+    .map(item => item.trim())
+    .filter(Boolean);
+}
+
 async function startRun() {
   if (running) return;
   const goal = $("goal").value.trim();
@@ -403,6 +434,9 @@ async function startRun() {
   localStorage.setItem("discussion", $("discussion").checked ? "1" : "0");
   localStorage.setItem("minDiscussion", $("minDiscussion").value || "2");
   localStorage.setItem("maxDiscussion", $("maxDiscussion").value || "5");
+  localStorage.setItem("requireCodeChange", $("requireCodeChange").checked ? "1" : "0");
+  localStorage.setItem("expectedFiles", $("expectedFiles").value.trim());
+  localStorage.setItem("autonomyProfile", $("autonomyProfile").value || "workspace");
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -421,6 +455,9 @@ async function startRun() {
       discussion: $("discussion").checked,
       min_discussion_rounds: Number($("minDiscussion").value) || 2,
       max_discussion_rounds: Number($("maxDiscussion").value) || 5,
+      require_code_change: $("requireCodeChange").checked,
+      expected_files: parseExpectedFiles(),
+      autonomy_profile: $("autonomyProfile").value || "workspace",
       max_rounds: Number($("maxRounds").value) || 2,
       timeout: Number($("timeout").value) || 3600,
     };
@@ -494,6 +531,7 @@ function renderRun(data) {
   renderError(data);
   renderContinue(run, data);
   renderPermissions(data.permissions || []);
+  renderDiscussion(data);
   renderVerification(data);
   renderFinalOutput(data);
   renderSteps(data.steps || []);
@@ -595,6 +633,21 @@ async function continueRun(runId, retryUnknown) {
   } catch (error) {
     alert(error.message);
   }
+}
+
+function renderDiscussion(data) {
+  const box = $("discussion");
+  const workflow = data.workflow || {};
+  const info = workflow.discussion;
+  if (!info || !info.enabled) { box.innerHTML = ""; return; }
+  const converged = info.converged === true
+    ? "已收敛" : info.converged === false ? "未收敛（按风险继续）" : "进行中";
+  const contract = (workflow.plan || "").trim();
+  box.innerHTML = `<details class="verify-card">
+    <summary>双 Agent 讨论：${Number(info.rounds) || 0} 轮 · ${esc(converged)}</summary>
+    <div class="muted" style="margin:8px 0">讨论消息见「消息」页；以下为生成的 ImplementationContract。</div>
+    <pre>${esc(contract.slice(0, 6000))}</pre>
+  </details>`;
 }
 
 function renderVerification(data) {
@@ -813,6 +866,9 @@ async function boot() {
   $("discussion").checked = localStorage.getItem("discussion") !== "0";
   $("minDiscussion").value = localStorage.getItem("minDiscussion") || "2";
   $("maxDiscussion").value = localStorage.getItem("maxDiscussion") || "5";
+  $("requireCodeChange").checked = localStorage.getItem("requireCodeChange") === "1";
+  $("expectedFiles").value = localStorage.getItem("expectedFiles") || "";
+  $("autonomyProfile").value = localStorage.getItem("autonomyProfile") || "workspace";
   $("startBtn").addEventListener("click", startRun);
   $("healthBtn").addEventListener("click", checkHealth);
   try {

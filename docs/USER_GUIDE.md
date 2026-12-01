@@ -332,6 +332,10 @@ python -m agentorchestrator --config config.yaml ui
   md，不会继承完整聊天历史；
 - 默认启用「双 Agent 讨论」：WorkBuddy 方案 + OpenCode 只读质疑，至少/最多讨论轮数
   可配置；收敛后生成实施契约，再由 Worker 执行；OpenCode 执行角色默认 `build`；
+- 「自治级别」控制权限：`supervised` / `workspace` / `full`；
+  `workspace` 自动放行工作区读写和白名单测试命令；
+- 可勾选「必须产生代码改动」并填写「预期交付文件」；协调器会在执行后独立检查，
+  不依赖 Planner/Reviewer 自述；
 - Planner 不会把实现/新建/修复任务降级成文档复核；Reviewer 会以用户原始目标验收，
   要求改代码但没有源码改动时会 blocked/revision；
 - 运行中可以「取消运行」，会尝试中止远端 Agent 并把 run 标记为 `cancelled`；

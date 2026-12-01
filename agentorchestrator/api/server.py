@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from ..adapters import build_adapters
 from ..adapters.base import AdapterError, AdapterTimeout
 from ..adapters.opencode import OpenCodeAdapter
-from ..config import AppConfig
+from ..config import AppConfig, PermissionSettings
 from ..deliverables import (
     deliverable_path,
     find_latest_deliverable,
@@ -49,6 +49,9 @@ class StartRunRequest(BaseModel):
     discussion: bool = False
     min_discussion_rounds: int = Field(default=2, ge=0, le=10)
     max_discussion_rounds: int = Field(default=5, ge=1, le=10)
+    require_code_change: bool = False
+    expected_files: list[str] = Field(default_factory=list)
+    autonomy_profile: Literal["supervised", "workspace", "full"] = "workspace"
 
 
 class ResumeRequest(BaseModel):
@@ -154,8 +157,33 @@ def _attach_discussant(adapters: dict[str, Any], worker: str) -> str | None:
     name = f"{worker}_discuss"
     settings = adapter.settings.model_copy(update={"agent": "plan"})
     clone = OpenCodeAdapter(name, settings)
+    clone.autonomy_profile = getattr(adapter, "autonomy_profile", "workspace")
     adapters[name] = clone
     return name
+
+
+def _apply_autonomy(adapters: dict[str, Any], profile: str) -> None:
+    policies = {
+        "supervised": PermissionSettings(
+            allow=["read"], ask=["write", "test", "network", "execute"],
+            deny=["delete", "install"],
+        ),
+        "workspace": PermissionSettings(
+            allow=["read", "write", "test", "execute"],
+            ask=["network", "install"], deny=["delete"],
+        ),
+        "full": PermissionSettings(
+            allow=["read", "write", "test", "execute", "network", "install"],
+            deny=[],
+        ),
+    }
+    policy = policies.get(profile, policies["workspace"])
+    for adapter in adapters.values():
+        if getattr(adapter, "kind", "") == "opencode":
+            adapter.autonomy_profile = profile if profile in policies else "workspace"
+        settings = getattr(adapter, "settings", None)
+        if settings is not None and hasattr(settings, "permissions"):
+            adapter.settings = settings.model_copy(update={"permissions": policy})
 
 
 def _derive_workflow(store: Store, run: Any) -> dict[str, Any]:
@@ -389,7 +417,12 @@ def create_app(config: AppConfig, store: Store,
         _apply_opencode_overrides(adapters, payload.opencode_model, directory,
                                   payload.opencode_agent, external_dirs)
         _apply_workbuddy_overrides(adapters, payload.workbuddy_model)
+        _apply_autonomy(adapters, payload.autonomy_profile)
         discussant = _attach_discussant(adapters, payload.worker) if payload.discussion else None
+        requirements = {
+            "require_code_change": payload.require_code_change,
+            "expected_files": [item.strip() for item in payload.expected_files if item.strip()],
+        }
         try:
             conversation = Conversation(store, adapters, goal=payload.goal)
         except Exception:
@@ -416,6 +449,8 @@ def create_app(config: AppConfig, store: Store,
             "discussant": discussant,
             "min_discussion_rounds": payload.min_discussion_rounds,
             "max_discussion_rounds": payload.max_discussion_rounds,
+            "requirements": requirements,
+            "autonomy_profile": payload.autonomy_profile,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, directory)),
             "max_rounds": payload.max_rounds,
             "timeout": payload.timeout,
@@ -439,6 +474,7 @@ def create_app(config: AppConfig, store: Store,
                     discussant=discussant,
                     min_discussion_rounds=payload.min_discussion_rounds,
                     max_discussion_rounds=payload.max_discussion_rounds,
+                    requirements=requirements,
                 )
             except Exception as exc:  # noqa: BLE001 - 记录到 UI
                 handle.error = f"{type(exc).__name__}: {exc}"
@@ -517,6 +553,9 @@ def create_app(config: AppConfig, store: Store,
         discussion_enabled = bool(parent.metadata.get("discussion") or (workflow.get("discussion") or {}).get("enabled"))
         min_discussion = int(parent.metadata.get("min_discussion_rounds") or 2)
         max_discussion = int(parent.metadata.get("max_discussion_rounds") or 5)
+        requirements = dict(parent.metadata.get("requirements") or {})
+        autonomy_profile = parent.metadata.get("autonomy_profile") or "workspace"
+        _apply_autonomy(adapters, autonomy_profile)
         discussant = _attach_discussant(adapters, worker) if discussion_enabled else None
         try:
             conversation = Conversation(store, adapters, goal=goal)
@@ -561,6 +600,8 @@ def create_app(config: AppConfig, store: Store,
             "discussant": discussant,
             "min_discussion_rounds": min_discussion,
             "max_discussion_rounds": max_discussion,
+            "requirements": requirements,
+            "autonomy_profile": autonomy_profile,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, workspace)),
             "max_rounds": max_rounds,
             "timeout": parent.metadata.get("timeout"),
@@ -592,6 +633,7 @@ def create_app(config: AppConfig, store: Store,
                     discussant=discussant,
                     min_discussion_rounds=min_discussion,
                     max_discussion_rounds=max_discussion,
+                    requirements=requirements,
                 )
             except Exception as exc:  # noqa: BLE001
                 handle.error = f"{type(exc).__name__}: {exc}"

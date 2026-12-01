@@ -74,6 +74,7 @@ class OpenCodeAdapter(AgentAdapter):
         self._replies: dict[str, AgentReply] = {}
         self._permission_seen: set[str] = set()
         self._permission_parents: dict[str, str | None] = {}
+        self.autonomy_profile = "workspace"
         self.permission_handler: PermissionHandler | None = None
 
     # ---- http helpers -----------------------------------------------------
@@ -349,18 +350,41 @@ class OpenCodeAdapter(AgentAdapter):
                 continue
         return False
 
-    def _permission_decision(self, name: str, patterns: list[str]) -> str:
+    @staticmethod
+    def _safe_command(command: str) -> bool:
+        text = str(command or "").strip().lower()
+        if not text:
+            return False
+        prefixes = (
+            "node --test", "node --check", "npm test", "npm run test",
+            "npm run lint", "pytest", "python -m pytest", "python -m py_compile",
+            "ruff ", "git status", "git diff", "git log", "git show", "git rev-parse",
+            "get-childitem", "get-content", "select-string", "where.exe", "dir ",
+            "ls ", "cat ", "rg ", "findstr ",
+        )
+        return text.startswith(prefixes)
+
+    def _permission_decision(self, name: str, patterns: list[str],
+                             metadata: dict[str, Any] | None = None) -> str:
         name = name.strip().lower()
         allowed = bool(patterns) and all(self._pattern_allowed(item) for item in patterns)
         if name in {"read", "list", "glob", "grep"}:
             return "allow" if (not patterns or allowed) else "ask"
         if name in {"external_directory", "edit", "write"}:
             return "allow" if allowed else "ask"
+        if name in {"bash", "execute", "command", "shell"}:
+            if self.autonomy_profile == "full":
+                return "allow"
+            meta = metadata if isinstance(metadata, dict) else {}
+            if self.autonomy_profile == "workspace" and self._safe_command(
+                str(meta.get("command") or "")
+            ):
+                return "allow"
+            return "ask"
         category = self.settings.permissions.category(
             f"{name} {' '.join(str(item) for item in patterns)}"
         )
-        # 执行类命令交给 UI 决定；未知/网络/写入默认 ask，删除/安装仍拒绝。
-        if category == "deny" and name in {"bash", "execute", "command", "shell"}:
+        if category == "deny":
             return "ask"
         return category
 
@@ -502,7 +526,7 @@ class OpenCodeAdapter(AgentAdapter):
             patterns = [str(item) for item in (
                 request.get("patterns") or request.get("resources") or []
             )]
-            decision = self._permission_decision(name, patterns)
+            decision = self._permission_decision(name, patterns, request.get("metadata"))
             if decision == "allow":
                 reply = "once"
             elif decision == "deny":

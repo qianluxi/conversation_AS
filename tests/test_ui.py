@@ -46,6 +46,8 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "WorkBuddy 模型（Planner / Reviewer）" in page.text
             assert "双 Agent 讨论" in page.text
             assert "最少讨论轮数" in page.text
+            assert "自治级别" in page.text
+            assert "必须产生代码改动" in page.text
             assert client.get("/api/permissions").json() == []
             assert client.post(
                 "/api/permissions/not-found", json={"decision": "deny"}

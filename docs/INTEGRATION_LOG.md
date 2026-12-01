@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.16.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.17.0 |
 
 ## OpenCode
 
@@ -96,6 +96,8 @@
 - 0.16.0：新增双 Agent 讨论阶段。WorkBuddy 提出/修订方案，独立 OpenCode 只读会话
   质疑；支持最少/最多讨论轮数、共识标记和 ImplementationContract。讨论完成后才
   进入 build 实施；UI 默认 build，并修复 Windows/POSIX 外部路径识别。
+- 0.17.0：增加自治级别（supervised/workspace/full）、独立验收（必须代码改动/
+  预期文件）和讨论卡片；workspace 对白名单测试命令自动放行，危险操作仍审批。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
