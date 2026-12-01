@@ -219,6 +219,35 @@ def test_workflow_injects_inherited_deliverable(store: Store) -> None:
     assert "【历史交付物内容】" in reviewer.calls[0]
 
 
+def test_discussion_phase_builds_contract_and_worker_executes(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["初始方案", "实施契约"])
+    discussant = ScriptedAdapter("discussant", ["质疑 CONSENSUS: YES"])
+    worker = ScriptedAdapter("worker", ["完成"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="讨论后实施",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="讨论后实施",
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=1, max_discussion_rounds=1,
+    ))
+
+    assert result["approved"] is True
+    workflow = conversation.get_workflow()
+    assert workflow["plan"] == "实施契约"
+    assert workflow["discussion"]["rounds"] == 1
+    assert workflow["discussion"]["converged"] is True
+    assert planner.calls[0].startswith("你是 Agent A")
+    assert discussant.calls[0].startswith("你是 Agent B")
+
+
 def test_workflow_prompts_require_implementation_and_goal_review(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["方案"])

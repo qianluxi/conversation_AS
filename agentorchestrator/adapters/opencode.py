@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -321,6 +322,14 @@ class OpenCodeAdapter(AgentAdapter):
     def _pattern_allowed(self, pattern: str) -> bool:
         raw = str(pattern or "").strip().strip('"')
         if not raw:
+            return False
+        # Windows drive/UNC paths must not be joined to a POSIX workspace.
+        windows_absolute = bool(
+            re.match(r"^[A-Za-z]:[\\/]", raw)
+            or raw.startswith("\\\\")
+            or raw.startswith("//")
+        )
+        if windows_absolute and os.name != "nt":
             return False
         raw = raw.split("*", 1)[0].rstrip("/\\")
         if not raw:

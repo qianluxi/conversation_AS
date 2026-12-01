@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.15.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.16.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -157,6 +157,18 @@ python -m agentorchestrator release --run-id <id> --message-id <id> --force
   运行 `npm install` / 构建 / 测试等长命令不会因为暂时无输出被误杀。
 - OpenCode 超时后保留 `provider_message_id` 与会话信息，可继续等待原任务，不重发；
   UI 提供「继续等待 / 核对恢复 / 中止远端 / 强制释放」。
+
+### 3.2 双 Agent 讨论与实施契约
+
+UI 默认启用「双 Agent 讨论」（可关闭）：
+
+- Agent A（WorkBuddy/Planner）提出方案、回应质疑、汇总实施契约；
+- Agent B（独立 OpenCode 只读会话）先读取实际代码，再提出反驳、替代方案和风险；
+- `min_discussion_rounds` 默认 2，`max_discussion_rounds` 默认 5；
+- 达到最少轮数且最新质疑包含 `CONSENSUS: YES` 才提前收敛，否则继续到上限；
+- 讨论完成后生成 `ImplementationContract`，作为 Worker 的执行依据；
+- Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施 + 审查返工；
+- 讨论会话始终使用 `plan` 只读模式，Worker 默认 `build`。
 
 ### 4. 原子完成，消除回复丢失窗口
 
@@ -422,7 +434,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 114 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 115 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..adapters import build_adapters
 from ..adapters.base import AdapterError, AdapterTimeout
+from ..adapters.opencode import OpenCodeAdapter
 from ..config import AppConfig
 from ..deliverables import (
     deliverable_path,
@@ -45,6 +46,9 @@ class StartRunRequest(BaseModel):
     workbuddy_model: str | None = None
     external_directory_allow: list[str] = Field(default_factory=list)
     inherit_deliverable: bool = False
+    discussion: bool = False
+    min_discussion_rounds: int = Field(default=2, ge=0, le=10)
+    max_discussion_rounds: int = Field(default=5, ge=1, le=10)
 
 
 class ResumeRequest(BaseModel):
@@ -140,6 +144,18 @@ def _apply_workbuddy_overrides(adapters: dict[str, Any], model: str | None) -> N
         settings = getattr(adapter, "settings", None)
         if settings is not None and hasattr(settings, "model"):
             adapter.settings = settings.model_copy(update={"model": model})
+
+
+def _attach_discussant(adapters: dict[str, Any], worker: str) -> str | None:
+    """为 OpenCode worker 创建只读讨论会话适配器。"""
+    adapter = adapters.get(worker)
+    if getattr(adapter, "kind", "") != "opencode":
+        return None
+    name = f"{worker}_discuss"
+    settings = adapter.settings.model_copy(update={"agent": "plan"})
+    clone = OpenCodeAdapter(name, settings)
+    adapters[name] = clone
+    return name
 
 
 def _derive_workflow(store: Store, run: Any) -> dict[str, Any]:
@@ -373,6 +389,7 @@ def create_app(config: AppConfig, store: Store,
         _apply_opencode_overrides(adapters, payload.opencode_model, directory,
                                   payload.opencode_agent, external_dirs)
         _apply_workbuddy_overrides(adapters, payload.workbuddy_model)
+        discussant = _attach_discussant(adapters, payload.worker) if payload.discussion else None
         try:
             conversation = Conversation(store, adapters, goal=payload.goal)
         except Exception:
@@ -395,6 +412,10 @@ def create_app(config: AppConfig, store: Store,
             "inherit_deliverable": payload.inherit_deliverable,
             "inherited_from_run_id": inherited_run_id,
             "inherited_deliverable_path": inherited_path,
+            "discussion": payload.discussion,
+            "discussant": discussant,
+            "min_discussion_rounds": payload.min_discussion_rounds,
+            "max_discussion_rounds": payload.max_discussion_rounds,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, directory)),
             "max_rounds": payload.max_rounds,
             "timeout": payload.timeout,
@@ -414,6 +435,10 @@ def create_app(config: AppConfig, store: Store,
                     verification_excludes=cfg.verification.exclude_dirs,
                     verification_limits=cfg.verification.model_dump(exclude={"exclude_dirs"}),
                     inherited_context=inherited_context,
+                    discussion=payload.discussion,
+                    discussant=discussant,
+                    min_discussion_rounds=payload.min_discussion_rounds,
+                    max_discussion_rounds=payload.max_discussion_rounds,
                 )
             except Exception as exc:  # noqa: BLE001 - 记录到 UI
                 handle.error = f"{type(exc).__name__}: {exc}"
@@ -489,6 +514,10 @@ def create_app(config: AppConfig, store: Store,
         external_dirs = list(parent.metadata.get("external_directory_allow") or [])
         if external_dirs:
             _apply_opencode_overrides(adapters, None, None, None, external_dirs)
+        discussion_enabled = bool(parent.metadata.get("discussion") or (workflow.get("discussion") or {}).get("enabled"))
+        min_discussion = int(parent.metadata.get("min_discussion_rounds") or 2)
+        max_discussion = int(parent.metadata.get("max_discussion_rounds") or 5)
+        discussant = _attach_discussant(adapters, worker) if discussion_enabled else None
         try:
             conversation = Conversation(store, adapters, goal=goal)
         except Exception:
@@ -528,6 +557,10 @@ def create_app(config: AppConfig, store: Store,
             "inherit_deliverable": bool(parent.metadata.get("inherit_deliverable")),
             "inherited_from_run_id": parent.metadata.get("inherited_from_run_id"),
             "inherited_deliverable_path": parent.metadata.get("inherited_deliverable_path"),
+            "discussion": discussion_enabled,
+            "discussant": discussant,
+            "min_discussion_rounds": min_discussion,
+            "max_discussion_rounds": max_discussion,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, workspace)),
             "max_rounds": max_rounds,
             "timeout": parent.metadata.get("timeout"),
@@ -555,6 +588,10 @@ def create_app(config: AppConfig, store: Store,
                     verification_excludes=cfg.verification.exclude_dirs,
                     verification_limits=cfg.verification.model_dump(exclude={"exclude_dirs"}),
                     inherited_context=inherited_context,
+                    discussion=discussion_enabled,
+                    discussant=discussant,
+                    min_discussion_rounds=min_discussion,
+                    max_discussion_rounds=max_discussion,
                 )
             except Exception as exc:  # noqa: BLE001
                 handle.error = f"{type(exc).__name__}: {exc}"

@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.15.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.16.0 |
 
 ## OpenCode
 
@@ -93,6 +93,9 @@
   Reviewer 模型；写入 run 元数据，继续任务时复用。
 - 0.15.1：加强目标对齐。Planner 不得把实现/新建/修复任务降级为文档复核；
   Reviewer 会收到用户原始目标，目标要求改代码但零源码改动时必须 blocked/revision。
+- 0.16.0：新增双 Agent 讨论阶段。WorkBuddy 提出/修订方案，独立 OpenCode 只读会话
+  质疑；支持最少/最多讨论轮数、共识标记和 ImplementationContract。讨论完成后才
+  进入 build 实施；UI 默认 build，并修复 Windows/POSIX 外部路径识别。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

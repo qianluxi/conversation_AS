@@ -589,6 +589,86 @@ class Conversation:
             await adapter.aclose()
 
 
+async def _run_discussion(conversation: Conversation, *,
+                           planner: str, discussant: str, goal: str,
+                           workspace_context: str, inherited_block: str,
+                           min_rounds: int, max_rounds: int,
+                           timeout: float | None) -> tuple[str, dict[str, Any]]:
+    """执行执行前的双 Agent 讨论，返回实施契约与收敛信息。"""
+    proposal = ""
+    critique = ""
+    converged = False
+    rounds = 0
+    for index in range(1, max(1, max_rounds) + 1):
+        if index == 1:
+            a_prompt = (
+                "你是 Agent A（方案设计者）。现在处于执行前讨论阶段，"
+                "不是实现阶段；不要修改任何文件。\n"
+                f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                "请提出初始方案，覆盖：架构/技术路线、分阶段步骤、关键取舍、"
+                "风险与验收标准。不要向用户提问。\n"
+                "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
+            )
+        else:
+            a_prompt = (
+                "你是 Agent A（方案设计者）。根据 Agent B 的质疑修订方案；"
+                "不要修改文件。\n"
+                f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
+                "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
+            )
+        proposal_reply = await conversation.ask(
+            planner, a_prompt, turn_id=0, timeout=timeout,
+            dedupe_key=f"{conversation.run_id}:discussion:{index}:proposal",
+            role="planner", phase=RunPhase.ANALYZING,
+        )
+        proposal = proposal_reply.text
+        b_prompt = (
+            "你是 Agent B（技术质疑者）。当前是执行前讨论阶段，"
+            "OpenCode 处于只读模式；必须先读取工作区实际代码，不得修改文件。\n"
+            f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+            f"【Agent A 方案/修订】\n{proposal[-10000:]}\n"
+            "请提出独立质疑：新发现的问题、反驳点、替代方案、未解决风险。"
+            "不要只表示赞同，也不要重复上一轮。\n"
+            "最后一行只能是 `CONSENSUS: YES`（方案已达到可实施条件）"
+            "或 `CONSENSUS: NO`（仍有重大问题）。"
+        )
+        critique_reply = await conversation.ask(
+            discussant, b_prompt, turn_id=0, timeout=timeout,
+            dedupe_key=f"{conversation.run_id}:discussion:{index}:critique",
+            role="discussant", phase=RunPhase.ANALYZING,
+        )
+        critique = critique_reply.text
+        rounds = index
+        if index >= max(0, min_rounds) and "CONSENSUS: YES" in critique.upper():
+            converged = True
+            break
+    contract_prompt = (
+        "你是 Agent A（方案设计者）。请把以上讨论收敛为一份 "
+        "ImplementationContract（实施契约），作为后续执行依据。\n"
+        f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+        "必须包含：目标、架构/技术选择、文件与模块清单、分阶段任务、"
+        "测试与验收命令、已知风险与未解决分歧。\n"
+        "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。"
+    )
+    contract_reply = await conversation.ask(
+        planner, contract_prompt, turn_id=0, timeout=timeout,
+        dedupe_key=f"{conversation.run_id}:discussion:contract",
+        role="planner", phase=RunPhase.ANALYZING,
+    )
+    contract = contract_reply.text.strip()
+    if not contract:
+        raise AdapterError("讨论阶段未能形成 ImplementationContract")
+    return contract, {
+        "rounds": rounds,
+        "converged": converged,
+        "min_rounds": min_rounds,
+        "max_rounds": max_rounds,
+        "unresolved": "" if converged else "达到讨论上限仍有未解决分歧",
+    }
+
+
 async def run_collaboration(conversation: Conversation, *,
                             planner: str, worker: str, reviewer: str | None = None,
                             max_rounds: int = 2, goal: str = "",
@@ -597,7 +677,11 @@ async def run_collaboration(conversation: Conversation, *,
                             read_only: bool = False,
                             verification_excludes: list[str] | None = None,
                             verification_limits: dict[str, Any] | None = None,
-                            inherited_context: str | None = None) -> dict[str, Any]:
+                            inherited_context: str | None = None,
+                            discussion: bool = False,
+                            discussant: str | None = None,
+                            min_discussion_rounds: int = 2,
+                            max_discussion_rounds: int = 5) -> dict[str, Any]:
     """结构化流程：分析 -> 执行 -> 结构化审查；支持从持久化检查点继续。"""
     reviewer = reviewer or planner
     workflow = conversation.get_workflow()
@@ -609,6 +693,7 @@ async def run_collaboration(conversation: Conversation, *,
             "stage": "plan", "round": 0, "plan": "", "work": "",
             "issues": "", "notes": "", "review": "", "review_result": None,
             "read_only": read_only, "verification": None,
+            "discussion": {"enabled": discussion, "rounds": 0, "converged": None},
             "created_at": utc_now().isoformat(),
         }
     else:
@@ -622,12 +707,28 @@ async def run_collaboration(conversation: Conversation, *,
         workflow.setdefault("review_result", None)
         workflow.setdefault("read_only", read_only)
         workflow.setdefault("verification", None)
+        workflow.setdefault("discussion", {"enabled": discussion, "rounds": 0,
+                                           "converged": None})
         workflow["goal"] = workflow.get("goal") or goal
         workflow["planner"] = workflow.get("planner") or planner
         workflow["worker"] = workflow.get("worker") or worker
         workflow["reviewer"] = workflow.get("reviewer") or reviewer
         workflow["max_rounds"] = int(workflow.get("max_rounds") or max_rounds)
         workflow["workspace"] = workflow.get("workspace") or workspace
+
+    discussion_state = dict(workflow.get("discussion") or {})
+    discussion = bool(workflow.get("discussion", {}).get("enabled", discussion))
+    min_discussion_rounds = max(0, int(min_discussion_rounds))
+    max_discussion_rounds = max(min_discussion_rounds, int(max_discussion_rounds))
+    if discussion and discussant and discussant not in conversation.adapters:
+        discussion = False
+        workflow["discussion_error"] = f"讨论 agent 不存在：{discussant}"
+    if not discussion:
+        discussant = None
+    if discussant:
+        metadata_extra = {"discussant": discussant}
+    else:
+        metadata_extra = {}
 
     max_rounds = int(workflow.get("max_rounds") or max_rounds)
     workspace = workflow.get("workspace") or workspace
@@ -657,7 +758,7 @@ async def run_collaboration(conversation: Conversation, *,
 
     metadata: dict[str, Any] = {
         "planner": planner, "worker": worker, "reviewer": reviewer,
-        "workspace": workspace, "read_only": read_only,
+        "workspace": workspace, "read_only": read_only, **metadata_extra,
     }
     workspace_context = ""
     if workspace:
@@ -685,6 +786,27 @@ async def run_collaboration(conversation: Conversation, *,
     verification_after = (workflow.get("verification") or {}).get("after")
 
     try:
+        if (stage == "plan" and discussion and discussant
+                and not discussion_state.get("done")):
+            contract, discussion_info = await _run_discussion(
+                conversation, planner=planner, discussant=discussant,
+                goal=str(workflow.get("goal") or goal),
+                workspace_context=workspace_context,
+                inherited_block=inherited_block,
+                min_rounds=min_discussion_rounds,
+                max_rounds=max_discussion_rounds,
+                timeout=timeout,
+            )
+            plan = contract
+            round_no = max(1, round_no)
+            discussion_state.update(discussion_info)
+            discussion_state["done"] = True
+            workflow.update(
+                plan=plan, stage="work", round=round_no, issues="",
+                discussion=discussion_state,
+            )
+            conversation.save_workflow(workflow, event_type="workflow_discussion_done")
+            stage = "work"
         if stage == "plan":
             conversation.set_phase(RunPhase.ANALYZING)
             plan_reply = await conversation.ask(

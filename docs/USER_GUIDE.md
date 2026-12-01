@@ -330,6 +330,8 @@ python -m agentorchestrator --config config.yaml ui
 - 每次 run 结束会生成 md 交付物（`data/deliverables/<workspace-hash>/<run_id>.md`），
   可在运行详情看到路径；启动时可勾选「继承同工作区上一次的 md 交付物」，只注入该
   md，不会继承完整聊天历史；
+- 默认启用「双 Agent 讨论」：WorkBuddy 方案 + OpenCode 只读质疑，至少/最多讨论轮数
+  可配置；收敛后生成实施契约，再由 Worker 执行；OpenCode 执行角色默认 `build`；
 - Planner 不会把实现/新建/修复任务降级成文档复核；Reviewer 会以用户原始目标验收，
   要求改代码但没有源码改动时会 blocked/revision；
 - 运行中可以「取消运行」，会尝试中止远端 Agent 并把 run 标记为 `cancelled`；

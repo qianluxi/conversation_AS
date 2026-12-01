@@ -165,6 +165,17 @@
           <div class="muted" style="margin-top:4px">默认关闭；开启后会把上一次交付物作为参考注入本次 Planner/Worker/Reviewer。</div>
         </div>
       </div>
+      <div class="row" style="grid-template-columns: 2fr 1fr 1fr">
+        <div>
+          <label style="display:flex;align-items:center;gap:8px;text-transform:none">
+            <input id="discussion" type="checkbox" style="width:auto" checked>
+            双 Agent 讨论（先只读讨论，再实施）
+          </label>
+          <div class="muted" style="margin-top:4px">WorkBuddy 方案 + OpenCode 只读质疑，多轮收敛后生成实施契约。</div>
+        </div>
+        <div><label>最少讨论轮数</label><input id="minDiscussion" type="number" value="2" min="0" max="10"></div>
+        <div><label>最多讨论轮数</label><input id="maxDiscussion" type="number" value="5" min="1" max="10"></div>
+      </div>
       <div class="row" style="grid-template-columns: 1fr 1fr">
         <div>
           <label>OpenCode 模型</label>
@@ -174,10 +185,10 @@
         <div>
           <label>OpenCode 执行角色</label>
           <select id="opencodeAgent">
-            <option value="plan">plan（只读检查，推荐）</option>
-            <option value="build">build（可修改代码）</option>
+            <option value="build" selected>build（可修改代码）</option>
+            <option value="plan">plan（只读检查）</option>
           </select>
-          <div class="muted" style="margin-top:6px">只检查代码请用 plan；需要修改再切换到 build。</div>
+          <div class="muted" style="margin-top:6px">实现类任务用 build；只读分析用 plan。讨论阶段始终使用只读会话。</div>
         </div>
       </div>
       <div class="row" style="grid-template-columns: 1fr">
@@ -188,7 +199,7 @@
         </div>
       </div>
       <div class="row-2">
-        <div><label>最大轮数</label><input id="maxRounds" type="number" value="2" min="1" max="10"></div>
+        <div><label>最大修订轮数</label><input id="maxRounds" type="number" value="2" min="1" max="10"></div>
         <div><label>单次 Agent 响应超时（秒）</label><input id="timeout" type="number" value="3600" min="30" max="7200"></div>
         <button id="healthBtn" class="secondary">检查连接</button>
         <button id="startBtn" class="primary">开始协作</button>
@@ -389,6 +400,9 @@ async function startRun() {
   localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());
   localStorage.setItem("inheritDeliverable", $("inheritDeliverable").checked ? "1" : "0");
   localStorage.setItem("workbuddyModel", $("workbuddyModel").value || "auto");
+  localStorage.setItem("discussion", $("discussion").checked ? "1" : "0");
+  localStorage.setItem("minDiscussion", $("minDiscussion").value || "2");
+  localStorage.setItem("maxDiscussion", $("maxDiscussion").value || "5");
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -404,6 +418,9 @@ async function startRun() {
       workbuddy_model: $("workbuddyModel").value || null,
       external_directory_allow: externalDirs,
       inherit_deliverable: $("inheritDeliverable").checked,
+      discussion: $("discussion").checked,
+      min_discussion_rounds: Number($("minDiscussion").value) || 2,
+      max_discussion_rounds: Number($("maxDiscussion").value) || 5,
       max_rounds: Number($("maxRounds").value) || 2,
       timeout: Number($("timeout").value) || 3600,
     };
@@ -793,6 +810,9 @@ async function boot() {
   bindTabs();
   $("externalAllow").value = localStorage.getItem("externalAllowDirs") || "";
   $("inheritDeliverable").checked = localStorage.getItem("inheritDeliverable") === "1";
+  $("discussion").checked = localStorage.getItem("discussion") !== "0";
+  $("minDiscussion").value = localStorage.getItem("minDiscussion") || "2";
+  $("maxDiscussion").value = localStorage.getItem("maxDiscussion") || "5";
   $("startBtn").addEventListener("click", startRun);
   $("healthBtn").addEventListener("click", checkHealth);
   try {
