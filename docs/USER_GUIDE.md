@@ -330,6 +330,8 @@ python -m agentorchestrator --config config.yaml ui
 - 每次 run 结束会生成 md 交付物（`data/deliverables/<workspace-hash>/<run_id>.md`），
   可在运行详情看到路径；启动时可勾选「继承同工作区上一次的 md 交付物」，只注入该
   md，不会继承完整聊天历史；
+- Planner 不会把实现/新建/修复任务降级成文档复核；Reviewer 会以用户原始目标验收，
+  要求改代码但没有源码改动时会 blocked/revision；
 - 运行中可以「取消运行」，会尝试中止远端 Agent 并把 run 标记为 `cancelled`；
 - 在「待处理 / 隔离消息」中可「继续等待」原任务、「核对恢复」、「中止远端」或
   强制释放；默认不重发、不自动中止远端。

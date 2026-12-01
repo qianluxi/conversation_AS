@@ -219,6 +219,28 @@ def test_workflow_injects_inherited_deliverable(store: Store) -> None:
     assert "【历史交付物内容】" in reviewer.calls[0]
 
 
+def test_workflow_prompts_require_implementation_and_goal_review(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["方案"])
+    worker = ScriptedAdapter("worker", ["完成"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="新建 5 个赛道",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="新建 5 个赛道",
+    ))
+
+    assert result["approved"] is True
+    assert "不得把实现、新建或修复任务降级为复核文档" in planner.calls[0]
+    assert "【用户原始目标】" in reviewer.calls[0]
+    assert "没有源码改动" in reviewer.calls[0]
+
+
 def test_unstarted_message_is_not_resent_by_default(store: Store) -> None:
     adapter = MockAdapter("worker", MockSettings(role="worker"))
     conversation = Conversation(store, {"worker": adapter}, goal="recover")

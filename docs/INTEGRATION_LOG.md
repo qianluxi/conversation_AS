@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.15.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.15.1 |
 
 ## OpenCode
 
@@ -91,6 +91,8 @@
 - 0.15.0：增加 WorkBuddy 模型选择。读取桌面端
   `/v2/enterprises/personal/models` 的 CLI 模型列表，前端按 run 选择 Planner/
   Reviewer 模型；写入 run 元数据，继续任务时复用。
+- 0.15.1：加强目标对齐。Planner 不得把实现/新建/修复任务降级为文档复核；
+  Reviewer 会收到用户原始目标，目标要求改代码但零源码改动时必须 blocked/revision。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
