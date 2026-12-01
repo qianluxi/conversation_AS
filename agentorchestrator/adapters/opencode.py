@@ -32,6 +32,7 @@ from .base import (
 log = logging.getLogger(__name__)
 
 PermissionHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+QuestionHandler = Callable[[dict[str, Any]], Awaitable[list[list[str]] | None]]
 
 
 @dataclass
@@ -76,6 +77,9 @@ class OpenCodeAdapter(AgentAdapter):
         self._permission_parents: dict[str, str | None] = {}
         self.autonomy_profile = "workspace"
         self.permission_handler: PermissionHandler | None = None
+        self.question_handler: QuestionHandler | None = None
+        self.question_policy = "recommended"
+        self._question_seen: set[str] = set()
 
     # ---- http helpers -----------------------------------------------------
 
@@ -555,6 +559,113 @@ class OpenCodeAdapter(AgentAdapter):
                 log.warning("回复 OpenCode 权限请求失败：%s", exc)
 
 
+    @staticmethod
+    def _recommended_answers(questions: list[dict[str, Any]]) -> list[list[str]]:
+        answers: list[list[str]] = []
+        for question in questions:
+            options = question.get("options") or []
+            labels = [str(item.get("label") or "") for item in options if item.get("label")]
+            if not labels:
+                answers.append([])
+                continue
+            recommended = next(
+                (label for label in labels
+                 if "recommended" in label.lower() or "推荐" in label),
+                labels[0],
+            )
+            answers.append([recommended])
+        return answers
+
+    async def _question_requests(self, session_id: str) -> list[dict[str, Any]]:
+        try:
+            response = await self._request(
+                "GET", "/question", params=self._params(),
+                timeout=min(self._request_timeout, 10.0),
+            )
+            items = response.json()
+        except AdapterRemoteError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            response = await self._request(
+                "GET", "/api/question/request", params=self._params(),
+                timeout=min(self._request_timeout, 10.0),
+            )
+            items = response.json().get("data") or []
+        return [item for item in items if isinstance(item, dict)]
+
+    async def _reply_question(self, request_id: str, session_id: str,
+                              answers: list[list[str]] | None) -> None:
+        style = self.settings.api_style
+        if answers is None:
+            if style == "v2":
+                path = f"/api/session/{session_id}/question/{request_id}/reject"
+            else:
+                path = f"/question/{request_id}/reject"
+            await self._request(
+                "POST", path, params=None if style == "v2" else self._params(),
+                timeout=min(self._request_timeout, 10.0),
+            )
+            return
+        body = {"answers": answers}
+        if style == "v2":
+            path = f"/api/session/{session_id}/question/{request_id}/reply"
+            params = None
+        else:
+            path = f"/question/{request_id}/reply"
+            params = self._params()
+        try:
+            await self._request(
+                "POST", path, params=params, json=body,
+                timeout=min(self._request_timeout, 10.0),
+            )
+        except AdapterRemoteError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            fallback = (f"/question/{request_id}/reply" if style == "v2"
+                        else f"/api/session/{session_id}/question/{request_id}/reply")
+            await self._request(
+                "POST", fallback, params=self._params(), json=body,
+                timeout=min(self._request_timeout, 10.0),
+            )
+
+    async def _handle_questions(self, session_id: str) -> None:
+        try:
+            requests = await self._question_requests(session_id)
+        except AdapterError as exc:
+            log.debug("读取 OpenCode 问题请求失败：%s", exc)
+            return
+        for request in requests:
+            request_id = str(request.get("id") or "")
+            if not request_id or request_id in self._question_seen:
+                continue
+            request_session = str(request.get("sessionID") or "")
+            if not request_session or not await self._session_belongs(
+                request_session, session_id,
+            ):
+                continue
+            questions = request.get("questions") or []
+            if self.question_policy == "recommended":
+                answers = self._recommended_answers(questions)
+            elif self.question_policy == "ask" and self.question_handler is not None:
+                self._question_seen.add(request_id)
+                try:
+                    answers = await self.question_handler({
+                        "request_id": request_id,
+                        "session_id": request_session,
+                        "questions": questions,
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("OpenCode 问题处理失败，按拒绝处理：%s", exc)
+                    answers = None
+            else:
+                answers = None
+            self._question_seen.add(request_id)
+            try:
+                await self._reply_question(request_id, request_session, answers)
+            except AdapterError as exc:
+                self._question_seen.discard(request_id)
+                log.warning("回复 OpenCode 问题失败：%s", exc)
+
     async def wait_response(self, ref: MessageRef, *, timeout: float | None = None) -> AgentReply:
         cached = self._replies.pop(ref.message_id, None)
         if cached is not None:
@@ -571,6 +682,7 @@ class OpenCodeAdapter(AgentAdapter):
         last_change = loop.time()
         while True:
             await self._handle_permissions(pending.session_id)
+            await self._handle_questions(pending.session_id)
             reply, partial, running_tools = await self._poll(pending, deadline)
             if reply is not None:
                 self._pending.pop(ref.message_id, None)

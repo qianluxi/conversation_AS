@@ -548,3 +548,13 @@ def test_autonomy_profile_controls_bash_permission() -> None:
     assert adapter._permission_decision(
         "bash", [], {"command": "node --test"},
     ) == "ask"
+
+def test_question_recommended_answer_prefers_marked_option() -> None:
+    answers = OpenCodeAdapter._recommended_answers([{
+        "question": "请选择路线",
+        "options": [
+            {"label": "路线 B：性能优先"},
+            {"label": "路线 A：玩法优先 (Recommended)"},
+        ],
+    }])
+    assert answers == [["路线 A：玩法优先 (Recommended)"]]

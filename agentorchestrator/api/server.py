@@ -25,7 +25,7 @@ from ..deliverables import (
 )
 from ..orchestrator.engine import Conversation, run_collaboration
 from ..messaging.schema import RunPhase, RunStatus
-from ..permissions import PermissionBroker
+from ..permissions import PermissionBroker, QuestionBroker
 from ..storage.database import Store
 
 log = logging.getLogger(__name__)
@@ -52,6 +52,7 @@ class StartRunRequest(BaseModel):
     require_code_change: bool = False
     expected_files: list[str] = Field(default_factory=list)
     autonomy_profile: Literal["supervised", "workspace", "full"] = "workspace"
+    question_policy: Literal["recommended", "ask", "reject"] = "recommended"
 
 
 class ResumeRequest(BaseModel):
@@ -78,6 +79,10 @@ class ContinueRequest(BaseModel):
 class PermissionResolveRequest(BaseModel):
     option_id: str | None = None
     decision: Literal["allow", "deny"] | None = None
+
+
+class QuestionResolveRequest(BaseModel):
+    answers: list[list[str]] = Field(min_length=1)
 
 
 @dataclass
@@ -158,8 +163,15 @@ def _attach_discussant(adapters: dict[str, Any], worker: str) -> str | None:
     settings = adapter.settings.model_copy(update={"agent": "plan"})
     clone = OpenCodeAdapter(name, settings)
     clone.autonomy_profile = getattr(adapter, "autonomy_profile", "workspace")
+    clone.question_policy = getattr(adapter, "question_policy", "recommended")
     adapters[name] = clone
     return name
+
+
+def _apply_question_policy(adapters: dict[str, Any], policy: str) -> None:
+    for adapter in adapters.values():
+        if getattr(adapter, "kind", "") == "opencode":
+            adapter.question_policy = policy
 
 
 def _apply_autonomy(adapters: dict[str, Any], profile: str) -> None:
@@ -230,6 +242,18 @@ def _attach_permission_handlers(adapters: dict[str, Any], run_id: str,
         adapter.permission_handler = handler
 
 
+def _attach_question_handlers(adapters: dict[str, Any], run_id: str,
+                              broker: QuestionBroker) -> None:
+    for name, adapter in adapters.items():
+        if not hasattr(adapter, "question_handler"):
+            continue
+
+        async def handler(message: dict[str, Any], _name: str = name):
+            return await broker.request(run_id, _name, message.get("questions") or [])
+
+        adapter.question_handler = handler
+
+
 def _run_payload(store: Store, handle: RunHandle | None, run_id: str) -> dict[str, Any]:
     run = store.get_run(run_id)
     if run is None:
@@ -263,6 +287,7 @@ def create_app(config: AppConfig, store: Store,
     app.state.store = store
     app.state.handles = {}
     app.state.permission_broker = PermissionBroker()
+    app.state.question_broker = QuestionBroker()
     app.state.auth_token = auth_token
 
     @app.middleware("http")
@@ -418,6 +443,7 @@ def create_app(config: AppConfig, store: Store,
                                   payload.opencode_agent, external_dirs)
         _apply_workbuddy_overrides(adapters, payload.workbuddy_model)
         _apply_autonomy(adapters, payload.autonomy_profile)
+        _apply_question_policy(adapters, payload.question_policy)
         discussant = _attach_discussant(adapters, payload.worker) if payload.discussion else None
         requirements = {
             "require_code_change": payload.require_code_change,
@@ -431,6 +457,9 @@ def create_app(config: AppConfig, store: Store,
             raise
         _attach_permission_handlers(
             adapters, conversation.run_id, request.app.state.permission_broker,
+        )
+        _attach_question_handlers(
+            adapters, conversation.run_id, request.app.state.question_broker,
         )
 
         handle = RunHandle(run_id=conversation.run_id, conversation=conversation)
@@ -451,6 +480,7 @@ def create_app(config: AppConfig, store: Store,
             "max_discussion_rounds": payload.max_discussion_rounds,
             "requirements": requirements,
             "autonomy_profile": payload.autonomy_profile,
+            "question_policy": payload.question_policy,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, directory)),
             "max_rounds": payload.max_rounds,
             "timeout": payload.timeout,
@@ -556,6 +586,8 @@ def create_app(config: AppConfig, store: Store,
         requirements = dict(parent.metadata.get("requirements") or {})
         autonomy_profile = parent.metadata.get("autonomy_profile") or "workspace"
         _apply_autonomy(adapters, autonomy_profile)
+        question_policy = parent.metadata.get("question_policy") or "recommended"
+        _apply_question_policy(adapters, question_policy)
         discussant = _attach_discussant(adapters, worker) if discussion_enabled else None
         try:
             conversation = Conversation(store, adapters, goal=goal)
@@ -565,6 +597,9 @@ def create_app(config: AppConfig, store: Store,
             raise
         _attach_permission_handlers(
             adapters, conversation.run_id, request.app.state.permission_broker,
+        )
+        _attach_question_handlers(
+            adapters, conversation.run_id, request.app.state.question_broker,
         )
 
         new_workflow = dict(workflow)
@@ -602,6 +637,7 @@ def create_app(config: AppConfig, store: Store,
             "max_discussion_rounds": max_discussion,
             "requirements": requirements,
             "autonomy_profile": autonomy_profile,
+            "question_policy": question_policy,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, workspace)),
             "max_rounds": max_rounds,
             "timeout": parent.metadata.get("timeout"),
@@ -656,6 +692,7 @@ def create_app(config: AppConfig, store: Store,
         except KeyError:
             raise HTTPException(404, f"未知 run_id: {run_id}") from None
         payload["permissions"] = request.app.state.permission_broker.pending(run_id)
+        payload["questions"] = request.app.state.question_broker.pending(run_id)
         return payload
 
     @app.post("/api/runs/{run_id}/cancel")
@@ -678,6 +715,7 @@ def create_app(config: AppConfig, store: Store,
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
             request.app.state.permission_broker.cancel_run(run_id)
+            request.app.state.question_broker.cancel_run(run_id)
             latest = store.get_run(run_id) or run
             return {"run_id": run_id, "status": latest.status.value,
                     "phase": latest.phase.value}
@@ -711,6 +749,24 @@ def create_app(config: AppConfig, store: Store,
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"result": result, "permissions": broker.pending()}
+
+    @app.get("/api/questions")
+    async def list_questions(request: Request,
+                             run_id: str | None = None) -> list[dict[str, Any]]:
+        return request.app.state.question_broker.pending(run_id)
+
+    @app.post("/api/questions/{request_id}")
+    async def resolve_question(request_id: str,
+                               payload: QuestionResolveRequest,
+                               request: Request) -> dict[str, Any]:
+        broker: QuestionBroker = request.app.state.question_broker
+        try:
+            answers = broker.resolve(request_id, payload.answers)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"answers": answers, "questions": broker.pending()}
 
     def _ensure_not_active(request: Request, run_id: str) -> None:
         if _is_active(request.app.state.handles.get(run_id)):

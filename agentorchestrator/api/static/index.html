@@ -221,6 +221,17 @@
           <div class="muted" style="margin-top:6px">workspace：读写工作区、运行白名单测试命令自动放行；安装/外网/删除等仍受限。</div>
         </div>
       </div>
+      <div class="row" style="grid-template-columns: 1fr">
+        <div>
+          <label>Agent 提问策略</label>
+          <select id="questionPolicy">
+            <option value="recommended" selected>直接按推荐选项回答（无人值守）</option>
+            <option value="ask">在页面中让用户作答（半监督）</option>
+            <option value="reject">拒绝提问</option>
+          </select>
+          <div class="muted" style="margin-top:6px">recommended 会自动选择带“推荐/Recommended”的选项；ask 会显示问题卡片。</div>
+        </div>
+      </div>
       <div class="row-2">
         <div><label>最大修订轮数</label><input id="maxRounds" type="number" value="2" min="1" max="10"></div>
         <div><label>单次 Agent 响应超时（秒）</label><input id="timeout" type="number" value="3600" min="30" max="7200"></div>
@@ -252,6 +263,7 @@
       <div id="runError"></div>
       <div id="continueBar"></div>
       <div id="permissions"></div>
+      <div id="questions"></div>
       <div id="discussion"></div>
       <div id="verification"></div>
       <div id="finalOutput"></div>
@@ -437,6 +449,7 @@ async function startRun() {
   localStorage.setItem("requireCodeChange", $("requireCodeChange").checked ? "1" : "0");
   localStorage.setItem("expectedFiles", $("expectedFiles").value.trim());
   localStorage.setItem("autonomyProfile", $("autonomyProfile").value || "workspace");
+  localStorage.setItem("questionPolicy", $("questionPolicy").value || "recommended");
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -458,6 +471,7 @@ async function startRun() {
       require_code_change: $("requireCodeChange").checked,
       expected_files: parseExpectedFiles(),
       autonomy_profile: $("autonomyProfile").value || "workspace",
+      question_policy: $("questionPolicy").value || "recommended",
       max_rounds: Number($("maxRounds").value) || 2,
       timeout: Number($("timeout").value) || 3600,
     };
@@ -531,6 +545,7 @@ function renderRun(data) {
   renderError(data);
   renderContinue(run, data);
   renderPermissions(data.permissions || []);
+  renderQuestions(data.questions || []);
   renderDiscussion(data);
   renderVerification(data);
   renderFinalOutput(data);
@@ -633,6 +648,33 @@ async function continueRun(runId, retryUnknown) {
   } catch (error) {
     alert(error.message);
   }
+}
+
+function renderQuestions(items) {
+  const box = $("questions");
+  if (!items.length) { box.innerHTML = ""; return; }
+  box.innerHTML = items.map(request => {
+    const questions = request.questions || [];
+    return `<div class="verify-card">
+      <strong>Agent 需要你选择</strong>
+      ${questions.map(question => {
+        const options = (question.options || []).map(option =>
+          `<button class="secondary" onclick="answerQuestion('${esc(request.request_id)}','${esc(option.label)}')">${esc(option.label)}</button>`
+        ).join(" ");
+        return `<div style="margin-top:8px"><div>${esc(question.question || question.header || "")}</div><div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">${options}</div></div>`;
+      }).join("")}
+    </div>`;
+  }).join("");
+}
+
+async function answerQuestion(requestId, label) {
+  try {
+    await api(`/api/questions/${requestId}`, {
+      method: "POST",
+      body: JSON.stringify({ answers: [[label]] }),
+    });
+    if (currentRun) selectRun(currentRun);
+  } catch (error) { alert(error.message); }
 }
 
 function renderDiscussion(data) {
@@ -869,6 +911,7 @@ async function boot() {
   $("requireCodeChange").checked = localStorage.getItem("requireCodeChange") === "1";
   $("expectedFiles").value = localStorage.getItem("expectedFiles") || "";
   $("autonomyProfile").value = localStorage.getItem("autonomyProfile") || "workspace";
+  $("questionPolicy").value = localStorage.getItem("questionPolicy") || "recommended";
   $("startBtn").addEventListener("click", startRun);
   $("healthBtn").addEventListener("click", checkHealth);
   try {

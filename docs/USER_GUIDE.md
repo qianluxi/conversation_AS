@@ -334,6 +334,8 @@ python -m agentorchestrator --config config.yaml ui
   可配置；收敛后生成实施契约，再由 Worker 执行；OpenCode 执行角色默认 `build`；
 - 「自治级别」控制权限：`supervised` / `workspace` / `full`；
   `workspace` 自动放行工作区读写和白名单测试命令；
+- 「Agent 提问策略」：`recommended` 自动按推荐选项回答，`ask` 在页面作答，
+  `reject` 拒绝提问，避免 question 工具长时间等待；
 - 可勾选「必须产生代码改动」并填写「预期交付文件」；协调器会在执行后独立检查，
   不依赖 Planner/Reviewer 自述；
 - Planner 不会把实现/新建/修复任务降级成文档复核；Reviewer 会以用户原始目标验收，

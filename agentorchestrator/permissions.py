@@ -124,3 +124,66 @@ class PermissionBroker:
                 "created_at": request.created_at,
             })
         return items
+
+@dataclass
+class PendingQuestion:
+    request_id: str
+    run_id: str
+    agent: str
+    questions: list[dict[str, Any]]
+    future: asyncio.Future[list[list[str]] | None]
+    created_at: float = field(default_factory=time.time)
+
+
+class QuestionBroker:
+    """把 OpenCode question 请求转成 UI 选择，超时按拒绝处理。"""
+
+    def __init__(self, timeout: float = DEFAULT_PERMISSION_TIMEOUT) -> None:
+        self.timeout = timeout
+        self._pending: dict[str, PendingQuestion] = {}
+
+    async def request(self, run_id: str, agent: str,
+                      questions: list[dict[str, Any]]) -> list[list[str]] | None:
+        request = PendingQuestion(
+            request_id=f"qt_{uuid4().hex}",
+            run_id=run_id,
+            agent=agent,
+            questions=questions,
+            future=asyncio.get_running_loop().create_future(),
+        )
+        self._pending[request.request_id] = request
+        try:
+            return await asyncio.wait_for(asyncio.shield(request.future), timeout=self.timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self._pending.pop(request.request_id, None)
+
+    def resolve(self, request_id: str, answers: list[list[str]]) -> list[list[str]]:
+        request = self._pending.get(request_id)
+        if request is None:
+            raise KeyError(f"未知的问题请求：{request_id}")
+        if request.future.done():
+            raise RuntimeError("该问题请求已经处理")
+        normalized = [[str(label) for label in answer] for answer in answers]
+        request.future.set_result(normalized)
+        return normalized
+
+    def cancel_run(self, run_id: str) -> None:
+        for request in list(self._pending.values()):
+            if request.run_id == run_id and not request.future.done():
+                request.future.set_result(None)
+
+    def pending(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        items = []
+        for request in self._pending.values():
+            if run_id is not None and request.run_id != run_id:
+                continue
+            items.append({
+                "request_id": request.request_id,
+                "run_id": request.run_id,
+                "agent": request.agent,
+                "questions": request.questions,
+                "created_at": request.created_at,
+            })
+        return items
