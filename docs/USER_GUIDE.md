@@ -199,6 +199,9 @@ Web UI 会读取 WorkBuddy 桌面端当前账号的模型列表，提供「WorkB
 （Planner / Reviewer）」下拉框；选择只对当前 run 生效并写入 run 元数据。未选择时
 使用配置中的 `model`。
 
+WorkBuddy IPC 单次响应上限约 640 KB。超长对话会压缩历史；接近上限时下一次请求
+自动要求精简；`E_PAYLOAD_TOO_LARGE` 会自动压缩上下文重试一次。
+
 ```powershell
 python -m agentorchestrator --config config.yaml health
 python -m agentorchestrator --config config.yaml send --agent workbuddy --text "只回复 OK"

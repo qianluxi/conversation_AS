@@ -84,3 +84,32 @@ def test_ipc_list_models_filters_cli_models() -> None:
     result = run(adapter.list_models())
     assert result["current"] == "auto"
     assert [item["id"] for item in result["models"]] == ["auto", "glm-5.4"]
+
+def test_ipc_retries_payload_too_large_with_compact_prompt() -> None:
+    from agentorchestrator.adapters.base import AdapterRemoteError
+
+    calls: list[list[dict[str, str]]] = []
+
+    def fake(messages: list[dict[str, str]]) -> str:
+        calls.append([dict(item) for item in messages])
+        if len(calls) == 1:
+            raise AdapterRemoteError(
+                "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）：inline limit 655360"
+            )
+        return "精简后的答复"
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy", WorkBuddyIpcSettings(compact_reply_chars=1200), chat_fn=fake,
+    )
+
+    async def scenario():
+        session_id = await adapter.create_session("run1")
+        ref = await adapter.send_message(session_id, "请给出很长的方案")
+        reply = await adapter.wait_response(ref)
+        await adapter.aclose()
+        return reply
+
+    reply = run(scenario())
+    assert reply.text == "精简后的答复"
+    assert len(calls) == 2
+    assert "输出限制" in calls[1][-1]["content"]

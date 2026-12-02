@@ -232,6 +232,9 @@ class WorkBuddyIpcSettings(BaseModel):
     chat_path: str = "/v2/chat/completions"
     timeout: float = 3600.0
     history_limit: int = 20
+    max_history_chars: int = 120000
+    response_soft_limit_chars: int = 380000
+    compact_reply_chars: int = 6000
     library_path: str | None = None
 
 

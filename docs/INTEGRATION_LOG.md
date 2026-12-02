@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.18.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.18.1 |
 
 ## OpenCode
 
@@ -100,6 +100,8 @@
   预期文件）和讨论卡片；workspace 对白名单测试命令自动放行，危险操作仍审批。
 - 0.18.0：增加 OpenCode question 桥。默认按推荐选项自动回答；也可选择页面人工
   作答或拒绝提问，避免 Worker 卡在 question 工具直到超时。
+- 0.18.1：WorkBuddy IPC 长响应保护。超过字符预算压缩历史；接近 640KB inline
+  限制时要求精简；`E_PAYLOAD_TOO_LARGE` 自动压缩上下文重试。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

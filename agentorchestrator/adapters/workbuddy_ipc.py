@@ -74,6 +74,7 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         self._history: dict[str, list[dict[str, str]]] = {}
         self._replies: dict[str, AgentReply] = {}
         self._last_meta: dict[str, Any] = {}
+        self._force_compact = False
 
     # ---- vendor bootstrap -------------------------------------------------
 
@@ -119,6 +120,11 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             )
         if code in ("E_TIMEOUT", "E_UPSTREAM", "E_INTERNAL"):
             return AdapterUncertain(f"WorkBuddy IPC 调用结果不确定（{code}）：{message}")
+        if code == "E_PAYLOAD_TOO_LARGE":
+            return AdapterRemoteError(
+                f"WorkBuddy 响应超过 IPC inline 限制（{code}）：{message}",
+                status_code=413,
+            )
         if code in ("E_POLICY_DENIED", "E_REVOKED"):
             return AdapterAuthError(f"WorkBuddy IPC 被拒绝（{code}）：{message}")
         return AdapterError(f"WorkBuddy IPC 错误（{code or 'unknown'}）：{message}")
@@ -244,6 +250,33 @@ class WorkBuddyIpcAdapter(AgentAdapter):
     # ---- chat -------------------------------------------------------------
 
     @staticmethod
+    def _payload_too_large(exc: AdapterError) -> bool:
+        text = str(exc).lower()
+        return "payload_too_large" in text or "inline limit" in text or "655360" in text
+
+    def _fit_history(self, history: list[dict[str, str]]) -> None:
+        limit = max(1000, int(self.settings.max_history_chars))
+        while len(history) > 2:
+            size = sum(len(item.get("content") or "") for item in history)
+            if size <= limit:
+                break
+            del history[:2]
+
+    def _compact_messages(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
+        last = messages[-1] if messages else {"role": "user", "content": ""}
+        history = messages[:-1]
+        tail = history[-2:] if len(history) >= 2 else history
+        instruction = (
+            "\n\n【输出限制】请直接给出结论和最小必要证据，"
+            f"全文控制在 {max(1000, int(self.settings.compact_reply_chars))} 字以内；"
+            "不要重复上下文、代码、历史讨论或大段清单。"
+        )
+        return [
+            *tail,
+            {"role": "user", "content": str(last.get("content") or "") + instruction},
+        ]
+
+    @staticmethod
     def parse_sse(text: str) -> tuple[str, str, dict[str, Any] | None]:
         content: list[str] = []
         reasoning: list[str] = []
@@ -310,6 +343,9 @@ class WorkBuddyIpcAdapter(AgentAdapter):
 
         content, reasoning, usage = self.parse_sse(text)
         metadata: dict[str, Any] = {"usage": usage or {}}
+        if len(content) > max(1000, int(self.settings.response_soft_limit_chars)):
+            self._force_compact = True
+            metadata["response_compaction_next"] = True
         if not content.strip() and reasoning.strip():
             content = reasoning
             metadata["fallback_reasoning"] = True
@@ -321,8 +357,22 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                            timeout: float | None = None) -> MessageRef:
         async with self._send_lock:
             history = self._history.setdefault(session_id, [])
+            self._fit_history(history)
             messages = [*history, {"role": "user", "content": text}]
-            content, reasoning, metadata = await self._chat(messages, timeout)
+            compacted = False
+            if self._force_compact:
+                messages = self._compact_messages(messages)
+                compacted = True
+                self._force_compact = False
+            try:
+                content, reasoning, metadata = await self._chat(messages, timeout)
+            except AdapterError as exc:
+                if not self._payload_too_large(exc):
+                    raise
+                log.warning("WorkBuddy 响应过大，压缩上下文后重试")
+                compacted = True
+                messages = self._compact_messages(messages)
+                content, reasoning, metadata = await self._chat(messages, timeout)
             history.extend([
                 {"role": "user", "content": text},
                 {"role": "assistant", "content": content},
@@ -330,13 +380,15 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             limit = max(0, int(self.settings.history_limit)) * 2
             if limit and len(history) > limit:
                 del history[:-limit]
+            self._fit_history(history)
             message_id = f"wbipc-{uuid4().hex}"
             self._replies[message_id] = AgentReply(
                 session_id=session_id, text=content,
                 provider_message_id=message_id, stop_reason="end_turn",
                 usage=(metadata.get("usage") or {}),
                 metadata={**metadata, "model": self.settings.model,
-                          "reasoning_chars": len(reasoning)},
+                          "reasoning_chars": len(reasoning),
+                          "response_compacted": compacted},
             )
             return MessageRef(session_id=session_id, message_id=message_id,
                               metadata={"cache": True})

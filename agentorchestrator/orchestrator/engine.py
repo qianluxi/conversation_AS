@@ -669,7 +669,8 @@ async def _run_discussion(conversation: Conversation, *,
         f"用户目标：{goal}\n{workspace_context}{inherited_block}"
         "必须包含：目标、架构/技术选择、文件与模块清单、分阶段任务、"
         "测试与验收命令、已知风险与未解决分歧。\n"
-        "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。"
+        "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。\n"
+        "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
     )
     contract_reply = await conversation.ask(
         planner, contract_prompt, turn_id=0, timeout=timeout,
