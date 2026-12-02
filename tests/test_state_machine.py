@@ -545,3 +545,38 @@ def test_cancelled_run_is_marked_cancelled(tmp_path: Path) -> None:
     worker_steps = [s for s in store.list_steps(conversation.run_id) if s.role == "worker"]
     assert worker_steps and worker_steps[0].state is StepState.CANCELLED
     store.close()
+
+class PayloadFailPlanner(ScriptedAdapter):
+    async def send_message(self, session_id, text, *, timeout=None):
+        if "ImplementationContract" in text:
+            self.calls.append(text)
+            raise AdapterError(
+                "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）：inline limit 655360"
+            )
+        return await super().send_message(session_id, text, timeout=timeout)
+
+
+def test_discussion_contract_falls_back_when_workbuddy_payload_too_large(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = PayloadFailPlanner("planner", ["初始方案"])
+    discussant = ScriptedAdapter("discussant", ["质疑 CONSENSUS: YES"])
+    worker = ScriptedAdapter("worker", ["完成"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="降级契约",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="降级契约",
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=1, max_discussion_rounds=1,
+    ))
+
+    workflow = conversation.get_workflow()
+    assert result["approved"] is True
+    assert workflow["discussion"]["contract_fallback"] is True
+    assert "自动降级" in workflow["plan"]

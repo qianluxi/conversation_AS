@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.18.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.18.2`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -373,6 +373,7 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
 - 超过 `max_history_chars` 时压缩最旧历史；
 - 上次响应接近限制时，下一次请求自动附加“精简输出”约束；
 - 捕获 `E_PAYLOAD_TOO_LARGE` 后压缩上下文并重试一次；
+- 讨论契约仍然超限时，使用讨论摘要生成降级 ImplementationContract，继续执行；
 - 仍失败时明确报错，不静默丢失；
 - 交付物 md 超过 120,000 字符时拆分到 `<run_id>.parts/part-NN.md`，主文件保留
   头部和分片链接。
@@ -462,7 +463,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 120 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 121 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

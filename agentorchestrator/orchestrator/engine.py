@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,8 @@ from ..messaging.schema import (
 from ..review import REVIEW_CONTRACT, ReviewParseError, ReviewResult, parse_review_result, review_as_prompt
 from ..storage.database import Store
 from ..verification import capture_workspace, verification_prompt, workspace_changed
+
+log = logging.getLogger(__name__)
 
 
 class Conversation:
@@ -672,12 +675,36 @@ async def _run_discussion(conversation: Conversation, *,
         "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。\n"
         "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
     )
-    contract_reply = await conversation.ask(
-        planner, contract_prompt, turn_id=0, timeout=timeout,
-        dedupe_key=f"{conversation.run_id}:discussion:contract",
-        role="planner", phase=RunPhase.ANALYZING,
-    )
-    contract = contract_reply.text.strip()
+    fallback = False
+    try:
+        contract_reply = await conversation.ask(
+            planner, contract_prompt, turn_id=0, timeout=timeout,
+            dedupe_key=f"{conversation.run_id}:discussion:contract",
+            role="planner", phase=RunPhase.ANALYZING,
+        )
+        contract = contract_reply.text.strip()
+    except AdapterError as exc:
+        text = str(exc).lower()
+        if not (
+            "payload_too_large" in text
+            or "inline limit" in text
+            or "655360" in text
+        ):
+            raise
+        log.warning("WorkBuddy 契约响应过大，使用讨论摘要生成降级契约")
+        fallback = True
+        contract = (
+            "# ImplementationContract（自动降级）\n\n"
+            f"## 用户目标\n{goal}\n\n"
+            "## 讨论结论（截断）\n"
+            f"{proposal[-4000:]}\n\n"
+            "## 最后质疑与风险\n"
+            f"{critique[-2500:]}\n\n"
+            "## 执行要求\n"
+            "- 依据上述目标与讨论结论实际修改工作区源码，不要只输出文档。\n"
+            "- 先检查当前代码，再实施最小可行变更。\n"
+            "- 完成后运行项目现有测试，并在结果中报告改动与验证输出。\n"
+        )
     if not contract:
         raise AdapterError("讨论阶段未能形成 ImplementationContract")
     return contract, {
@@ -686,6 +713,7 @@ async def _run_discussion(conversation: Conversation, *,
         "min_rounds": min_rounds,
         "max_rounds": max_rounds,
         "unresolved": "" if converged else "达到讨论上限仍有未解决分歧",
+        "contract_fallback": fallback,
     }
 
 

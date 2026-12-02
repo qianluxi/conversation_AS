@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.18.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.18.2 |
 
 ## OpenCode
 
@@ -103,6 +103,8 @@
 - 0.18.1：WorkBuddy IPC 长响应保护。超过字符预算压缩历史；接近 640KB inline
   限制时要求精简；`E_PAYLOAD_TOO_LARGE` 自动压缩上下文重试。超长交付物
   （>120,000 字符）拆分为 `<run_id>.parts/part-NN.md`。
+- 0.18.2：契约响应仍超限时使用讨论摘要生成降级 ImplementationContract，
+  避免讨论完成后因 WorkBuddy 输出上限直接失败；记录 `contract_fallback`。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
