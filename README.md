@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.18.2`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.18.3`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -166,6 +166,9 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - Agent B（独立 OpenCode 只读会话）先读取实际代码，再提出反驳、替代方案和风险；
 - `min_discussion_rounds` 默认 2，`max_discussion_rounds` 默认 5；
 - 达到最少轮数且最新质疑包含 `CONSENSUS: YES` 才提前收敛，否则继续到上限；
+- 讨论达到上限仍未收敛时，协调器以 `discussion_not_converged` 结束，不会让
+  Worker 在“契约无效”的情况下自行猜测执行；
+- 收敛后的契约统一以 `CONSENSUS: YES` 结尾，避免模型残留 `NO` 导致 Worker 停摆；
 - 讨论完成后生成 `ImplementationContract`，作为 Worker 的执行依据；
 - Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施 + 审查返工；
 - 讨论会话始终使用 `plan` 只读模式，Worker 默认 `build`；
@@ -463,7 +466,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 121 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 122 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

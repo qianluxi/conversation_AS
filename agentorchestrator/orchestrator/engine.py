@@ -707,6 +707,12 @@ async def _run_discussion(conversation: Conversation, *,
         )
     if not contract:
         raise AdapterError("讨论阶段未能形成 ImplementationContract")
+    contract_lines = [
+        line for line in contract.splitlines()
+        if not line.strip().upper().startswith("CONSENSUS:")
+    ]
+    contract = "\n".join(contract_lines).strip()
+    contract += f"\n\nCONSENSUS: {'YES' if converged else 'NO'}"
     return contract, {
         "rounds": rounds,
         "converged": converged,
@@ -859,6 +865,22 @@ async def run_collaboration(conversation: Conversation, *,
                 discussion=discussion_state,
             )
             conversation.save_workflow(workflow, event_type="workflow_discussion_done")
+            if not discussion_state.get("converged"):
+                workflow["stage"] = "blocked"
+                workflow["error"] = "discussion_not_converged"
+                conversation.save_workflow(workflow, event_type="workflow_discussion_blocked")
+                conversation.finish(
+                    RunStatus.FAILED, RunPhase.FAILED,
+                    {**metadata, "approved": False, "rounds": 0,
+                     "reason": "discussion_not_converged",
+                     "discussion": discussion_state},
+                )
+                return {
+                    "run_id": conversation.run_id, "approved": False,
+                    "rounds": 0, "plan": plan, "work": "",
+                    "review": "", "review_result": None,
+                    "error": "双 Agent 讨论未收敛；请调整路线/减少分歧后重试，未进入实施",
+                }
             stage = "work"
         if stage == "plan":
             conversation.set_phase(RunPhase.ANALYZING)

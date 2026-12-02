@@ -263,7 +263,7 @@ def test_discussion_phase_builds_contract_and_worker_executes(store: Store) -> N
 
     assert result["approved"] is True
     workflow = conversation.get_workflow()
-    assert workflow["plan"] == "实施契约"
+    assert workflow["plan"].startswith("实施契约")
     assert workflow["discussion"]["rounds"] == 1
     assert workflow["discussion"]["converged"] is True
     assert planner.calls[0].startswith("你是 Agent A")
@@ -554,6 +554,32 @@ class PayloadFailPlanner(ScriptedAdapter):
                 "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）：inline limit 655360"
             )
         return await super().send_message(session_id, text, timeout=timeout)
+
+
+def test_discussion_without_consensus_blocks_before_worker(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["初始方案", "未生效契约"])
+    discussant = ScriptedAdapter("discussant", ["仍有分歧 CONSENSUS: NO"])
+    worker = ScriptedAdapter("worker", ["不应执行"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="未收敛",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="未收敛",
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=1, max_discussion_rounds=1,
+    ))
+
+    assert result["approved"] is False
+    assert "未收敛" in result["error"]
+    assert worker.calls == []
+    assert "CONSENSUS: NO" in conversation.get_workflow()["plan"]
 
 
 def test_discussion_contract_falls_back_when_workbuddy_payload_too_large(store: Store) -> None:
