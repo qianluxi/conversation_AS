@@ -9,6 +9,9 @@ from typing import Any
 
 from .messaging.schema import TERMINAL_STATUSES
 
+MAX_DELIVERABLE_CHARS = 120000
+MAX_PART_CHARS = 80000
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -164,8 +167,48 @@ def render_deliverable(store: Any, run_id: str) -> Path:
 
     path = deliverable_path(store, run_id, workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n".join(lines)
+    parts: list[Path] = []
+    if len(content) > MAX_DELIVERABLE_CHARS:
+        part_dir = path.parent / f"{run_id}.parts"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        for old in part_dir.glob("part-*.md"):
+            old.unlink(missing_ok=True)
+        chunks: list[str] = []
+        current: list[str] = []
+        size = 0
+        for line in lines:
+            addition = len(line) + 1
+            if current and size + addition > MAX_PART_CHARS:
+                chunks.append("\n".join(current))
+                current = []
+                size = 0
+            current.append(line)
+            size += addition
+        if current:
+            chunks.append("\n".join(current))
+        for index, chunk in enumerate(chunks, start=1):
+            part = part_dir / f"part-{index:02d}.md"
+            part.write_text(chunk + "\n", encoding="utf-8")
+            parts.append(part)
+        header = lines[:9]
+        links = [
+            f"- [part-{index:02d}]({part.relative_to(path.parent).as_posix()})"
+            for index, part in enumerate(parts, start=1)
+        ]
+        content = "\n".join([
+            *header,
+            "",
+            f"> 交付物超过 {MAX_DELIVERABLE_CHARS} 字符，已拆分为 {len(parts)} 个文件。",
+            "",
+            "## 拆分文件",
+            "",
+            *links,
+            "",
+        ])
+        metadata["deliverable_parts"] = [str(part) for part in parts]
     temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text("\n".join(lines), encoding="utf-8")
+    temp.write_text(content, encoding="utf-8")
     temp.replace(path)
 
     metadata["deliverable_path"] = str(path)

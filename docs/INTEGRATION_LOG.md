@@ -101,7 +101,8 @@
 - 0.18.0：增加 OpenCode question 桥。默认按推荐选项自动回答；也可选择页面人工
   作答或拒绝提问，避免 Worker 卡在 question 工具直到超时。
 - 0.18.1：WorkBuddy IPC 长响应保护。超过字符预算压缩历史；接近 640KB inline
-  限制时要求精简；`E_PAYLOAD_TOO_LARGE` 自动压缩上下文重试。
+  限制时要求精简；`E_PAYLOAD_TOO_LARGE` 自动压缩上下文重试。超长交付物
+  （>120,000 字符）拆分为 `<run_id>.parts/part-NN.md`。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

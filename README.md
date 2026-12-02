@@ -373,7 +373,9 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
 - 超过 `max_history_chars` 时压缩最旧历史；
 - 上次响应接近限制时，下一次请求自动附加“精简输出”约束；
 - 捕获 `E_PAYLOAD_TOO_LARGE` 后压缩上下文并重试一次；
-- 仍失败时明确报错，不静默丢失。
+- 仍失败时明确报错，不静默丢失；
+- 交付物 md 超过 120,000 字符时拆分到 `<run_id>.parts/part-NN.md`，主文件保留
+  头部和分片链接。
 
 ```powershell
 # WorkBuddy 桌面端保持运行并已登录
@@ -460,7 +462,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 119 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 120 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

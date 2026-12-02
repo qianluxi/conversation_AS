@@ -52,3 +52,26 @@ def test_render_and_find_latest_deliverable(tmp_path: Path) -> None:
     assert "上一次执行结果" in found_text
     assert "上一次执行结果" in read_deliverable(path)
     store.close()
+
+def test_large_deliverable_is_split_into_parts(tmp_path: Path) -> None:
+    store = Store(tmp_path / "large.db")
+    workspace = tmp_path / "workspace-large"
+    workspace.mkdir()
+    run = store.create_run("大交付物")
+    store.update_run(run.run_id, metadata={
+        "workspace": str(workspace),
+        "worker": "opencode",
+        "reviewer": "workbuddy",
+        "workflow": {
+            "plan": "方案",
+            "work": "内容" * 100000,
+            "review": "审查",
+        },
+    })
+    path = render_deliverable(store, run.run_id)
+    refreshed = store.get_run(run.run_id)
+    parts = refreshed.metadata.get("deliverable_parts") or []
+    assert parts
+    assert all(Path(part).is_file() for part in parts)
+    assert path.stat().st_size < 120000
+    store.close()
