@@ -438,6 +438,10 @@ async function startRun() {
   if (running) return;
   const goal = $("goal").value.trim();
   if (!goal) { setError("请先填写任务目标。"); return; }
+  if ($("requireCodeChange").checked && $("opencodeAgent").value === "plan") {
+    setError("当前是 plan 只读模式，无法产生代码改动；请改用 build，或取消“必须产生代码改动”。");
+    return;
+  }
   setError("");
   const externalDirs = parseExternalDirs();
   localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());

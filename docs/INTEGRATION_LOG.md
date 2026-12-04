@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.19.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.19.1 |
 
 ## OpenCode
 
@@ -111,6 +111,8 @@
 - 0.19.0：拆分用户交付摘要与内部报告。`<run_id>.user.md` 只放结论/要点/建议，
   `<run_id>.md` 保留方案/契约/审查/证据；Reviewer 可输出 `user_summary`，UI 优先展示
   用户摘要并自动打开最新 run。
+- 0.19.1：前端校验 plan 只读与“必须产生代码改动”冲突，避免提交必然 acceptance_failed
+  的任务。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
