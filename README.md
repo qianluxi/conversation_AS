@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.19.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.19.2`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -172,6 +172,8 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 讨论完成后生成 `ImplementationContract`，作为 Worker 的执行依据；
 - Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施 + 审查返工；
 - 讨论会话始终使用 `plan` 只读模式，Worker 默认 `build`；
+- `plan` 且未勾选「必须产生代码改动」时自动进入**分析模式**：Planner/Worker 只输出
+  基于代码证据的改进要点，Reviewer 不要求源码改动，避免把“列要点”误判为实施任务；
 - Agent 提问策略：`recommended`（自动按推荐选项回答）、`ask`（页面中人工作答）、
   `reject`（拒绝提问）。默认 recommended，避免无人值守时卡在 question 工具。
 
@@ -470,7 +472,7 @@ agentorchestrator/
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 122 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 123 项：单元 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）

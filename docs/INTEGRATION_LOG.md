@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.19.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.19.2 |
 
 ## OpenCode
 
@@ -113,6 +113,8 @@
   用户摘要并自动打开最新 run。
 - 0.19.1：前端校验 plan 只读与“必须产生代码改动”冲突，避免提交必然 acceptance_failed
   的任务。
+- 0.19.2：plan + 不要求代码改动自动进入分析模式；Planner/Worker/Reviewer 使用分析
+  提示词，输出改进要点清单，不再把“先列要点”误当作实施契约。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

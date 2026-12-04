@@ -606,3 +606,24 @@ def test_discussion_contract_falls_back_when_workbuddy_payload_too_large(store: 
     assert result["approved"] is True
     assert workflow["discussion"]["contract_fallback"] is True
     assert "自动降级" in workflow["plan"]
+
+def test_analysis_only_prompts_do_not_require_implementation(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["分析方案"])
+    worker = ScriptedAdapter("worker", ["1. [玩法] 要点 — index.html:1 — 建议"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="讨论并列出改进要点",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="讨论并列出改进要点", analysis_only=True,
+    ))
+
+    assert result["approved"] is True
+    assert "只要求分析" in planner.calls[0]
+    assert "只读分析执行者" in worker.calls[0]
+    assert "不要要求修改代码" in reviewer.calls[0]

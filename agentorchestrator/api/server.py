@@ -53,6 +53,7 @@ class StartRunRequest(BaseModel):
     expected_files: list[str] = Field(default_factory=list)
     autonomy_profile: Literal["supervised", "workspace", "full"] = "workspace"
     question_policy: Literal["recommended", "ask", "reject"] = "recommended"
+    analysis_only: bool | None = None
 
 
 class ResumeRequest(BaseModel):
@@ -447,11 +448,17 @@ def create_app(config: AppConfig, store: Store,
         _apply_workbuddy_overrides(adapters, payload.workbuddy_model)
         _apply_autonomy(adapters, payload.autonomy_profile)
         _apply_question_policy(adapters, payload.question_policy)
-        discussant = _attach_discussant(adapters, payload.worker) if payload.discussion else None
         requirements = {
             "require_code_change": payload.require_code_change,
             "expected_files": [item.strip() for item in payload.expected_files if item.strip()],
         }
+        analysis_only = payload.analysis_only
+        if analysis_only is None:
+            analysis_only = payload.opencode_agent == "plan" and not payload.require_code_change
+        discussion_enabled = bool(payload.discussion and not analysis_only)
+        discussant = (
+            _attach_discussant(adapters, payload.worker) if discussion_enabled else None
+        )
         try:
             conversation = Conversation(store, adapters, goal=payload.goal)
         except Exception:
@@ -477,11 +484,12 @@ def create_app(config: AppConfig, store: Store,
             "inherit_deliverable": payload.inherit_deliverable,
             "inherited_from_run_id": inherited_run_id,
             "inherited_deliverable_path": inherited_path,
-            "discussion": payload.discussion,
+            "discussion": discussion_enabled,
             "discussant": discussant,
             "min_discussion_rounds": payload.min_discussion_rounds,
             "max_discussion_rounds": payload.max_discussion_rounds,
             "requirements": requirements,
+            "analysis_only": analysis_only,
             "autonomy_profile": payload.autonomy_profile,
             "question_policy": payload.question_policy,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, directory)),
@@ -503,11 +511,12 @@ def create_app(config: AppConfig, store: Store,
                     verification_excludes=cfg.verification.exclude_dirs,
                     verification_limits=cfg.verification.model_dump(exclude={"exclude_dirs"}),
                     inherited_context=inherited_context,
-                    discussion=payload.discussion,
+                    discussion=discussion_enabled,
                     discussant=discussant,
                     min_discussion_rounds=payload.min_discussion_rounds,
                     max_discussion_rounds=payload.max_discussion_rounds,
                     requirements=requirements,
+                    analysis_only=bool(analysis_only),
                 )
             except Exception as exc:  # noqa: BLE001 - 记录到 UI
                 handle.error = f"{type(exc).__name__}: {exc}"
@@ -583,7 +592,15 @@ def create_app(config: AppConfig, store: Store,
         external_dirs = list(parent.metadata.get("external_directory_allow") or [])
         if external_dirs:
             _apply_opencode_overrides(adapters, None, None, None, external_dirs)
-        discussion_enabled = bool(parent.metadata.get("discussion") or (workflow.get("discussion") or {}).get("enabled"))
+        analysis_only = parent.metadata.get("analysis_only")
+        if analysis_only is None:
+            analysis_only = agent_name == "plan" and not (
+                parent.metadata.get("requirements") or {}
+            ).get("require_code_change")
+        discussion_enabled = bool(
+            (parent.metadata.get("discussion") or (workflow.get("discussion") or {}).get("enabled"))
+            and not analysis_only
+        )
         min_discussion = int(parent.metadata.get("min_discussion_rounds") or 2)
         max_discussion = int(parent.metadata.get("max_discussion_rounds") or 5)
         requirements = dict(parent.metadata.get("requirements") or {})
@@ -639,6 +656,7 @@ def create_app(config: AppConfig, store: Store,
             "min_discussion_rounds": min_discussion,
             "max_discussion_rounds": max_discussion,
             "requirements": requirements,
+            "analysis_only": bool(analysis_only),
             "autonomy_profile": autonomy_profile,
             "question_policy": question_policy,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, workspace)),
@@ -673,6 +691,7 @@ def create_app(config: AppConfig, store: Store,
                     min_discussion_rounds=min_discussion,
                     max_discussion_rounds=max_discussion,
                     requirements=requirements,
+                    analysis_only=bool(analysis_only),
                 )
             except Exception as exc:  # noqa: BLE001
                 handle.error = f"{type(exc).__name__}: {exc}"

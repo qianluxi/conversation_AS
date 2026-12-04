@@ -736,7 +736,8 @@ async def run_collaboration(conversation: Conversation, *,
                             discussant: str | None = None,
                             min_discussion_rounds: int = 2,
                             max_discussion_rounds: int = 5,
-                            requirements: dict[str, Any] | None = None) -> dict[str, Any]:
+                            requirements: dict[str, Any] | None = None,
+                            analysis_only: bool = False) -> dict[str, Any]:
     """结构化流程：分析 -> 执行 -> 结构化审查；支持从持久化检查点继续。"""
     reviewer = reviewer or planner
     workflow = conversation.get_workflow()
@@ -750,6 +751,7 @@ async def run_collaboration(conversation: Conversation, *,
             "read_only": read_only, "verification": None,
             "discussion": {"enabled": discussion, "rounds": 0, "converged": None},
             "requirements": dict(requirements or {}),
+            "analysis_only": analysis_only,
             "created_at": utc_now().isoformat(),
         }
     else:
@@ -766,6 +768,7 @@ async def run_collaboration(conversation: Conversation, *,
         workflow.setdefault("discussion", {"enabled": discussion, "rounds": 0,
                                            "converged": None})
         workflow.setdefault("requirements", dict(requirements or {}))
+        workflow.setdefault("analysis_only", analysis_only)
         workflow["goal"] = workflow.get("goal") or goal
         workflow["planner"] = workflow.get("planner") or planner
         workflow["worker"] = workflow.get("worker") or worker
@@ -774,6 +777,7 @@ async def run_collaboration(conversation: Conversation, *,
         workflow["workspace"] = workflow.get("workspace") or workspace
 
     requirements = dict(workflow.get("requirements") or {})
+    analysis_only = bool(workflow.get("analysis_only", analysis_only))
 
     discussion_state = dict(workflow.get("discussion") or {})
     discussion = bool(workflow.get("discussion", {}).get("enabled", discussion))
@@ -845,7 +849,7 @@ async def run_collaboration(conversation: Conversation, *,
     verification_after = (workflow.get("verification") or {}).get("after")
 
     try:
-        if (stage == "plan" and discussion and discussant
+        if (stage == "plan" and discussion and discussant and not analysis_only
                 and not discussion_state.get("done")):
             contract, discussion_info = await _run_discussion(
                 conversation, planner=planner, discussant=discussant,
@@ -884,26 +888,45 @@ async def run_collaboration(conversation: Conversation, *,
             stage = "work"
         if stage == "plan":
             conversation.set_phase(RunPhase.ANALYZING)
+            if analysis_only:
+                planner_prompt = (
+                    "你是需求分析与改进规划者。用户本轮只要求分析、讨论或列出要点，"
+                    "不要实施代码，也不要生成 ImplementationContract。\n"
+                    f"任务：{workflow.get('goal') or goal}\n"
+                    f"{workspace_context}{inherited_block}"
+                    "要求：\n"
+                    "- 你无法访问文件系统，不要猜测仓库内容；\n"
+                    "- 方案必须要求执行者在工作目录实际读取代码并给出行号/文件证据；\n"
+                    "- 输出以“改进要点清单”为交付，覆盖功能、结构、配置、玩法、健壮性、"
+                    "性能、可测试性等维度，并要求按优先级排序；\n"
+                    "- 不得要求修改代码、提交、打 tag 或创建实施契约；\n"
+                    "- 不要向用户提问，不要截图或用浏览器/GUI验证；\n"
+                    "输出：检查范围、要点清单格式、优先级规则、验收标准。"
+                )
+            else:
+                planner_prompt = (
+                    "你是需求分析与方案设计者。请针对下面的协作任务形成可执行的任务方案。\n"
+                    f"任务：{workflow.get('goal') or goal}\n"
+                    f"{workspace_context}"
+                    f"{inherited_block}"
+                    "要求：\n"
+                    "- 你无法访问文件系统或执行命令，不要猜测仓库内容，也不要假设 README/代码现状；\n"
+                    "- 但执行者可以访问上述工作目录；检查代码任务应在方案中明确要求执行者在"
+                    "该目录读取文件/运行 git，并给出实际证据；\n"
+                    "- 不要写“等待用户提供代码”，也不要向用户提问或要求确认；\n"
+                    "- 除非用户明确只要方案/分析/文档，否则必须给出实际修改代码的实现步骤；"
+                    "不得把实现、新建或修复任务降级为复核文档、追加 md 或只输出报告；\n"
+                    "- 只给出步骤、检查项、期望结果与判定标准；\n"
+                    "- 不要把截图、浏览器打开页面、GUI/游戏窗口作为验证手段；"
+                    "验证应设计成静态检查或可分阶段执行的命令行测试；\n"
+                    "- 如果任务很简单（例如只输出一行文本），方案必须保持极简，"
+                    "不要扩展交付物、检查清单或额外字段；\n"
+                    "- 只做方案，不要修改代码。\n"
+                    "输出：目标、检查项、期望结果、约束。"
+                )
             plan_reply = await conversation.ask(
                 planner,
-                "你是需求分析与方案设计者。请针对下面的协作任务形成可执行的任务方案。\n"
-                f"任务：{workflow.get('goal') or goal}\n"
-                f"{workspace_context}"
-                f"{inherited_block}"
-                "要求：\n"
-                "- 你无法访问文件系统或执行命令，不要猜测仓库内容，也不要假设 README/代码现状；\n"
-                "- 但执行者可以访问上述工作目录；检查代码任务应在方案中明确要求执行者在"
-                "该目录读取文件/运行 git，并给出实际证据；\n"
-                "- 不要写“等待用户提供代码”，也不要向用户提问或要求确认；\n"
-                "- 除非用户明确只要方案/分析/文档，否则必须给出实际修改代码的实现步骤；"
-                "不得把实现、新建或修复任务降级为复核文档、追加 md 或只输出报告；\n"
-                "- 只给出步骤、检查项、期望结果与判定标准；\n"
-                "- 不要把截图、浏览器打开页面、GUI/游戏窗口作为验证手段；"
-                "验证应设计成静态检查或可分阶段执行的命令行测试；\n"
-                "- 如果任务很简单（例如只输出一行文本），方案必须保持极简，"
-                "不要扩展交付物、检查清单或额外字段；\n"
-                "- 只做方案，不要修改代码。\n"
-                "输出：目标、检查项、期望结果、约束。",
+                planner_prompt,
                 turn_id=0, timeout=timeout,
                 dedupe_key=f"{conversation.run_id}:0:{planner}",
                 role="planner", phase=RunPhase.ANALYZING,
@@ -950,23 +973,40 @@ async def run_collaboration(conversation: Conversation, *,
                 conversation.save_workflow(workflow, event_type="workflow_node_work")
                 notes = str(workflow.get("notes") or "")
                 resume_note = f"【继续说明】{notes}\n" if notes else ""
+                if analysis_only:
+                    worker_prompt = (
+                        "你是只读分析执行者。用户本轮只要求分析、讨论或列出改进要点，"
+                        "禁止修改代码、提交或创建文件。\n"
+                        f"{workspace_context}{resume_note}{inherited_block}"
+                        "请实际读取工作区代码，输出改进要点清单；每条格式为：\n"
+                        "`[维度] 要点 — 证据（文件:行/函数） — 建议方向`\n"
+                        "按高/中/低优先级分组，覆盖功能、结构、配置、玩法、健壮性、"
+                        "性能、可测试性中至少五项。只依据实际代码，不猜测。\n"
+                        f"【分析方案】\n{plan}\n"
+                        f"【上一轮审查意见】\n{issues or '无'}\n"
+                        "不要向用户提问，不要展开实施。"
+                    )
+                else:
+                    worker_prompt = (
+                        "你是任务执行者。请严格依据任务方案完成工作。\n"
+                        f"{workspace_context}{resume_note}"
+                        f"{inherited_block}"
+                        "涉及代码检查/修改时，直接在工作目录使用工具（读取文件、rg、git 等），"
+                        "不要等待用户粘贴代码；只有方案明确不涉及代码时才直接给出文本结果。\n"
+                        "如果方案包含对仓库现状的断言，必须先实际读取/执行验证，以工具结果为准。\n"
+                        "不要运行可能长时间阻塞或常驻的命令（启动服务、打开浏览器、GUI、"
+                        "交互式程序、文件监视器）；不要读取/生成截图或图片，验证优先用静态检查"
+                        "或短时命令行测试。\n"
+                        "优先使用可分阶段执行的命令。预计运行较久的命令（安装依赖、完整测试、"
+                        "构建、迁移）可以正常执行，但应尽量保存输出日志、在完成后检查退出码；"
+                        "不要仅因暂时没有标准输出就判定命令挂起。\n"
+                        f"【任务方案】\n{plan}\n"
+                        f"【上一轮审查意见】\n{issues or '无'}\n"
+                        "要求：说明你实际检查了哪些文件/命令；不要改动任务范围之外的文件。"
+                    )
                 work_reply = await conversation.ask(
                     worker,
-                    "你是任务执行者。请严格依据任务方案完成工作。\n"
-                    f"{workspace_context}{resume_note}"
-                    f"{inherited_block}"
-                    "涉及代码检查/修改时，直接在工作目录使用工具（读取文件、rg、git 等），"
-                    "不要等待用户粘贴代码；只有方案明确不涉及代码时才直接给出文本结果。\n"
-                    "如果方案包含对仓库现状的断言，必须先实际读取/执行验证，以工具结果为准。\n"
-                    "不要运行可能长时间阻塞或常驻的命令（启动服务、打开浏览器、GUI、"
-                    "交互式程序、文件监视器）；不要读取/生成截图或图片，验证优先用静态检查"
-                    "或短时命令行测试。\n"
-                    "优先使用可分阶段执行的命令。预计运行较久的命令（安装依赖、完整测试、"
-                    "构建、迁移）可以正常执行，但应尽量保存输出日志、在完成后检查退出码；"
-                    "不要仅因暂时没有标准输出就判定命令挂起。\n"
-                    f"【任务方案】\n{plan}\n"
-                    f"【上一轮审查意见】\n{issues or '无'}\n"
-                    "要求：说明你实际检查了哪些文件/命令；不要改动任务范围之外的文件。",
+                    worker_prompt,
                     turn_id=round_no, timeout=timeout,
                     dedupe_key=f"{conversation.run_id}:{round_no}:{worker}",
                     role="worker", phase=RunPhase.EXECUTING,
@@ -1043,22 +1083,38 @@ async def run_collaboration(conversation: Conversation, *,
                 verification_before, verification_after,
             )
             conversation.save_workflow(workflow, event_type="workflow_node_review")
+            if analysis_only:
+                review_prompt = (
+                    "你是审查者。本轮用户目标只要求分析、讨论或列出改进要点，"
+                    "不要要求修改代码或进入实施。\n"
+                    f"{workspace_context}{inherited_block}{verification_text}"
+                    f"【用户原始目标】\n{workflow.get('goal') or goal}\n"
+                    "请检查执行结果是否是一份基于实际代码证据、按优先级排序、覆盖足够维度的"
+                    "改进要点清单；有充分证据即可 approved。不要因为工作区没有代码改动而 blocked。\n"
+                    f"【任务方案】\n{plan}\n"
+                    f"【执行结果】\n{work_text}\n\n"
+                    f"{REVIEW_CONTRACT}"
+                )
+            else:
+                review_prompt = (
+                    "你是审查者。请结合任务方案与执行结果进行审查。\n"
+                    f"{workspace_context}"
+                    f"{inherited_block}"
+                    f"{verification_text}"
+                    f"【用户原始目标】\n{workflow.get('goal') or goal}\n"
+                    "以用户原始目标为最高验收标准，先检查执行结果是否真正满足目标；"
+                    "如果目标要求实现、新建或修改代码，但执行结果只有文档更新、没有源码改动，"
+                    "必须判定 blocked 或 revision_required，不得 approved。"
+                    "不要提出与用户目标无关的新要求；方案偏离用户目标时以用户目标为准。"
+                    "方案中对仓库现状的断言不一定为真，请以执行结果中的实际证据为准。"
+                    "如果工作目录已提供，而执行结果声称“未收到代码”，应视为未完成任务。\n"
+                    f"【任务方案】\n{plan}\n"
+                    f"【执行结果】\n{work_text}\n\n"
+                    f"{REVIEW_CONTRACT}"
+                )
             review_reply = await conversation.ask(
                 reviewer,
-                "你是审查者。请结合任务方案与执行结果进行审查。\n"
-                f"{workspace_context}"
-                f"{inherited_block}"
-                f"{verification_text}"
-                f"【用户原始目标】\n{workflow.get('goal') or goal}\n"
-                "以用户原始目标为最高验收标准，先检查执行结果是否真正满足目标；"
-                "如果目标要求实现、新建或修改代码，但执行结果只有文档更新、没有源码改动，"
-                "必须判定 blocked 或 revision_required，不得 approved。"
-                "不要提出与用户目标无关的新要求；方案偏离用户目标时以用户目标为准。"
-                "方案中对仓库现状的断言不一定为真，请以执行结果中的实际证据为准。"
-                "如果工作目录已提供，而执行结果声称“未收到代码”，应视为未完成任务。\n"
-                f"【任务方案】\n{plan}\n"
-                f"【执行结果】\n{work_text}\n\n"
-                f"{REVIEW_CONTRACT}",
+                review_prompt,
                 turn_id=round_no, timeout=timeout,
                 dedupe_key=f"{conversation.run_id}:{round_no}:{reviewer}",
                 role="reviewer", phase=RunPhase.REVIEWING,
