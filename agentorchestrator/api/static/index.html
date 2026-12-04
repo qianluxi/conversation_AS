@@ -876,7 +876,7 @@ async function releaseMessage(runId, messageId) {
 async function loadHistory() {
   try {
     const runs = await api("/api/runs?limit=15");
-    if (!runs.length) { $("history").innerHTML = `<div class="empty">还没有运行记录。</div>`; return; }
+    if (!runs.length) { $("history").innerHTML = `<div class="empty">还没有运行记录。</div>`; return []; }
     $("history").innerHTML = runs.map(run => `
       <div class="history-item" onclick="selectRun('${esc(run.run_id)}')">
         <div class="goal">${esc(run.goal || "(无目标)")}</div>
@@ -884,8 +884,10 @@ async function loadHistory() {
           <span>${fmtTime(run.created_at)}</span>
           <span>${esc(run.run_id.slice(0, 18))}…</span></div>
       </div>`).join("");
+    return runs;
   } catch (error) {
     $("history").innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    return [];
   }
 }
 
@@ -918,7 +920,8 @@ async function boot() {
     await loadAgents();
     await loadModels();
     await loadWorkBuddyModels();
-    loadHistory();
+    const runs = await loadHistory();
+    if (runs.length) selectRun(runs[0].run_id);
     loadPending();
     checkHealth();
   } catch (error) {

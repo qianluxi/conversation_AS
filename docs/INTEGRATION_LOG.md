@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.18.3 |
+| 协调器 | conversation_AS 0.6.x ~ 0.18.4 |
 
 ## OpenCode
 
@@ -107,6 +107,7 @@
   避免讨论完成后因 WorkBuddy 输出上限直接失败；记录 `contract_fallback`。
 - 0.18.3：讨论未收敛时直接 blocked（`discussion_not_converged`），不启动 Worker；
   收敛契约统一写入 `CONSENSUS: YES`，避免 Worker 依据 `NO` 自行停摆。
+- 0.18.4：页面加载后自动打开最新 run 的交付物，避免刷新后停留在旧运行。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
