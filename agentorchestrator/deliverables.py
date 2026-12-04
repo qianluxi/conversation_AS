@@ -30,6 +30,13 @@ def deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
     ).resolve()
 
 
+def user_deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
+    return (
+        store.path.parent / "deliverables" / _workspace_key(workspace)
+        / f"{run_id}.user.md"
+    ).resolve()
+
+
 def read_deliverable(path: str | Path, limit: int = 20000) -> str:
     try:
         text = Path(path).read_text(encoding="utf-8")
@@ -211,7 +218,34 @@ def render_deliverable(store: Any, run_id: str) -> Path:
     temp.write_text(content, encoding="utf-8")
     temp.replace(path)
 
+    review_text = review_result.get("summary") if isinstance(review_result, dict) else None
+    reviewer_summary = (
+        review_result.get("user_summary") if isinstance(review_result, dict) else None
+    )
+    user_body = (reviewer_summary or work or "").strip()
+    if len(user_body) > 20000:
+        user_body = user_body[:20000] + "\n\n…（摘要过长，完整内容见内部报告）\n"
+    user_lines = [
+        f"# 用户交付摘要：{run_id}",
+        "",
+        f"- 目标：{run.goal or '（无）'}",
+        f"- 状态：`{run.status.value}` / `{run.phase.value}`",
+        f"- 内部报告：`{path}`",
+        "",
+        "## 结论 / 要点 / 建议",
+        "",
+        user_body or "本次没有产生面向用户的交付内容；详见内部报告。",
+        "",
+    ]
+    if user_body and review_text:
+        user_lines += ["## 审查结论", "", str(review_text).strip(), ""]
+    user_path = user_deliverable_path(store, run_id, workspace)
+    user_temp = user_path.with_suffix(user_path.suffix + ".tmp")
+    user_temp.write_text("\n".join(user_lines), encoding="utf-8")
+    user_temp.replace(user_path)
+
     metadata["deliverable_path"] = str(path)
+    metadata["user_deliverable_path"] = str(user_path)
     metadata["deliverable_generated_at"] = _utc_now()
     store.update_run(run_id, metadata=metadata)
     return path

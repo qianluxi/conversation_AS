@@ -90,6 +90,9 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert data["run"]["metadata"]["workbuddy_model"] == "hy4std"
             deliverable = data["run"]["metadata"].get("deliverable_path")
             assert deliverable and Path(deliverable).is_file()
+            user_deliverable = data["run"]["metadata"].get("user_deliverable_path")
+            assert user_deliverable and Path(user_deliverable).is_file()
+            assert data.get("user_summary")
             assert "执行完成" in data["final_output"]
             assert any(message["from_agent"] == "worker" for message in data["messages"])
             assert data["steps"] and all(step["state"] == "completed" for step in data["steps"])

@@ -330,9 +330,9 @@ python -m agentorchestrator --config config.yaml ui
   其他目录可选「允许一次 / 始终允许 / 拒绝」，超时拒绝；
   该处理同时覆盖 OpenCode 的 `task` 子代理（按 parentID 归属当前 run）；
   启动表单的「额外允许的外部目录」可预先填写参考仓库等路径，随 run 保存并复用；
-- 每次 run 结束会生成 md 交付物（`data/deliverables/<workspace-hash>/<run_id>.md`），
-  可在运行详情看到路径；启动时可勾选「继承同工作区上一次的 md 交付物」，只注入该
-  md，不会继承完整聊天历史；
+- 每次 run 结束会生成两份 md：`<run_id>.md`（内部报告：方案/契约/执行/审查/证据）
+  和 `<run_id>.user.md`（用户摘要：结论/要点/建议）；UI 顶部「用户交付摘要」只显示
+  后者，完整内部报告路径在运行详情中展示；
 - 默认启用「双 Agent 讨论」：WorkBuddy 方案 + OpenCode 只读质疑，至少/最多讨论轮数
   可配置；收敛后生成实施契约，再由 Worker 执行；OpenCode 执行角色默认 `build`；
 - 「自治级别」控制权限：`supervised` / `workspace` / `full`；

@@ -43,6 +43,9 @@ def test_render_and_find_latest_deliverable(tmp_path: Path) -> None:
     refreshed = store.get_run(run.run_id)
     assert refreshed is not None
     assert refreshed.metadata["deliverable_path"] == str(path)
+    user_path = Path(refreshed.metadata["user_deliverable_path"])
+    assert user_path.is_file()
+    assert "上一次执行结果" in user_path.read_text(encoding="utf-8")
 
     latest = find_latest_deliverable(store, str(workspace))
     assert latest is not None

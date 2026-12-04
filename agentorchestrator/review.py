@@ -38,6 +38,7 @@ class ReviewResult(BaseModel):
 
     decision: Literal["approved", "revision_required", "blocked"]
     summary: str = Field(min_length=1)
+    user_summary: str | None = None
     findings: list[Finding] = Field(default_factory=list)
     evidence: list[str]
     confidence: float = Field(ge=0.0, le=1.0)
@@ -70,6 +71,7 @@ REVIEW_CONTRACT = f"""只输出一个 JSON 对象，不要输出 JSON 之外的�
 {{
   "decision": "approved" | "revision_required" | "blocked",
   "summary": "一句话结论（不能为空）",
+  "user_summary": "面向用户的简短结论/要点/建议，可选，最多 500 字",
   "findings": [
     {{
       "severity": "info" | "low" | "medium" | "high" | "critical",

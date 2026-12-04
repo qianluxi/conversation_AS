@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.18.4 |
+| 协调器 | conversation_AS 0.6.x ~ 0.19.0 |
 
 ## OpenCode
 
@@ -108,6 +108,9 @@
 - 0.18.3：讨论未收敛时直接 blocked（`discussion_not_converged`），不启动 Worker；
   收敛契约统一写入 `CONSENSUS: YES`，避免 Worker 依据 `NO` 自行停摆。
 - 0.18.4：页面加载后自动打开最新 run 的交付物，避免刷新后停留在旧运行。
+- 0.19.0：拆分用户交付摘要与内部报告。`<run_id>.user.md` 只放结论/要点/建议，
+  `<run_id>.md` 保留方案/契约/审查/证据；Reviewer 可输出 `user_summary`，UI 优先展示
+  用户摘要并自动打开最新 run。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

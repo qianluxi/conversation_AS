@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.18.4`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.19.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -335,14 +335,18 @@ opencode:
 
 ### 交付物与继承
 
-每个 run 结束时，协调器都会生成一份 md 交付物：
+每个 run 结束会生成两份 md：
 
 ```text
-data/deliverables/<workspace-hash>/<run_id>.md
+data/deliverables/<workspace-hash>/<run_id>.md        # 内部报告
+data/deliverables/<workspace-hash>/<run_id>.user.md   # 用户交付摘要
 ```
 
-内容包括目标、方案、执行结果、审查结果、工作区验证和继承来源。交付物路径写入
-`run.metadata.deliverable_path`，在 UI 运行详情中显示。
+- 用户摘要只包含目标、结论/要点/建议；UI 的「用户交付摘要」显示这份内容。
+- 内部报告包含方案/契约、执行明细、审查、证据和工作区验证；路径记录在
+  `run.metadata.deliverable_path`。
+- 用户摘要路径记录在 `run.metadata.user_deliverable_path`。
+- 页面加载后自动选中最新 run；避免刷新后停留在旧交付物。
 
 启动表单可勾选「继承同工作区上一次的 md 交付物」：
 

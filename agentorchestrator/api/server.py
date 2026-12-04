@@ -266,6 +266,8 @@ def _run_payload(store: Store, handle: RunHandle | None, run_id: str) -> dict[st
     worker_replies = [m for m in messages if worker_name and m.from_agent == worker_name]
     final_output = worker_replies[-1].content if worker_replies else ""
     workflow = run.metadata.get("workflow") or _derive_workflow(store, run)
+    user_path = run.metadata.get("user_deliverable_path")
+    user_summary = read_deliverable(user_path) if user_path else ""
     return {
         "run": _json(run),
         "workflow": workflow,
@@ -276,6 +278,7 @@ def _run_payload(store: Store, handle: RunHandle | None, run_id: str) -> dict[st
         "error": handle.error if handle else None,
         "last_error": last_error,
         "final_output": final_output,
+        "user_summary": user_summary,
         "result": handle.result if handle else None,
     }
 

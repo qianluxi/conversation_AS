@@ -535,7 +535,11 @@ function renderRun(data) {
   if (deliverable) {
     const inherited = run.metadata.inherited_from_run_id
       ? `；继承自 ${run.metadata.inherited_from_run_id}` : "";
-    $("runMeta").innerHTML += `<div class="muted" style="margin-top:4px;word-break:break-all">交付物：${esc(deliverable)}${esc(inherited)}</div>`;
+    $("runMeta").innerHTML += `<div class="muted" style="margin-top:4px;word-break:break-all">内部报告：${esc(deliverable)}${esc(inherited)}</div>`;
+  }
+  const userDeliverable = run.metadata && run.metadata.user_deliverable_path;
+  if (userDeliverable) {
+    $("runMeta").innerHTML += `<div class="muted" style="margin-top:2px;word-break:break-all">用户摘要：${esc(userDeliverable)}</div>`;
   }
   const wbModel = run.metadata && run.metadata.workbuddy_model;
   if (wbModel) {
@@ -721,12 +725,12 @@ ${esc(after.status || "clean")}</pre>
 }
 
 function renderFinalOutput(data) {
-  currentFinalOutput = data.final_output || "";
+  currentFinalOutput = data.user_summary || data.final_output || "";
   const box = $("finalOutput");
   if (!currentFinalOutput.trim()) { box.innerHTML = ""; return; }
   box.innerHTML = `<div class="deliverable">
     <div class="deliverable-head">
-      <h3>执行结果 / 最终交付物</h3>
+      <h3>用户交付摘要</h3>
       <button class="secondary" onclick="copyFinalOutput()">复制</button>
     </div>
     <pre>${esc(currentFinalOutput)}</pre>
@@ -758,7 +762,7 @@ function renderReview(run, data) {
   box.innerHTML = `
     <div class="review ${cls}">
       <h3>审查判定 ${badge(review.decision)} <span class="muted">confidence ${esc(review.confidence ?? "-")}</span></h3>
-      <div class="muted" style="margin-bottom:6px">这里只显示审查判定；具体建议/报告见上方「执行结果 / 最终交付物」。</div>
+      <div class="muted" style="margin-bottom:6px">这里只显示审查判定；用户结论见「用户交付摘要」，完整过程见「内部报告」。</div>
       <div>${esc(review.summary || "")}</div>
       ${findings ? `<ul>${findings}</ul>` : ""}
       ${evidence ? `<div class="muted" style="margin-top:8px">证据</div><ul>${evidence}</ul>` : ""}
