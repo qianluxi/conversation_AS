@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.22.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.23.0 |
 
 ## OpenCode
 
@@ -128,6 +128,11 @@
   回填 workflow；恢复出 COMPLETED 回复时直接复用而不重发，UNKNOWN/ACKNOWLEDGED
   继续阻断，FAILED/CANCELLED 才安全重试；UI 按 `discussion.status` 显示讨论状态并
   展示当前轮次、等待角色、最新方案/质疑与契约，仍有未确认消息时禁用继续按钮。
+- 0.23.0：统一恢复适配器构建 `build_run_adapters()`，按 run 元数据恢复 OpenCode
+  模型、工作目录、执行角色、自治权限、提问策略、WorkBuddy 模型和外部目录，并重建
+  动态 Discussant；`/resume`、`/wait`、`/release`、`/abort` 和 CLI `resume`/`release`
+  统一使用该逻辑，无法重建原 Discussant 时明确拒绝；讨论检查点引用消息缺失时
+  改为 fail-closed，禁止自动重新提交。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

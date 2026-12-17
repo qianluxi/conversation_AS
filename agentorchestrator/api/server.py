@@ -15,8 +15,7 @@ from pydantic import BaseModel, Field
 
 from ..adapters import build_adapters
 from ..adapters.base import AdapterError, AdapterTimeout
-from ..adapters.opencode import OpenCodeAdapter
-from ..config import AppConfig, PermissionSettings
+from ..config import AppConfig
 from ..deliverables import (
     deliverable_path,
     find_latest_deliverable,
@@ -26,6 +25,14 @@ from ..deliverables import (
 from ..orchestrator.engine import Conversation, run_collaboration
 from ..messaging.schema import RunPhase, RunStatus
 from ..permissions import PermissionBroker, QuestionBroker
+from ..runtime import (
+    apply_autonomy as _apply_autonomy,
+    apply_opencode_overrides as _apply_opencode_overrides,
+    apply_question_policy as _apply_question_policy,
+    apply_workbuddy_overrides as _apply_workbuddy_overrides,
+    attach_discussant as _attach_discussant,
+    build_run_adapters,
+)
 from ..storage.database import Store
 
 log = logging.getLogger(__name__)
@@ -119,87 +126,6 @@ def _json(model: Any) -> Any:
     return model.model_dump(mode="json")
 
 
-def _apply_opencode_overrides(adapters: dict[str, Any], spec: str | None,
-                              directory: str | None,
-                              agent: str | None = None,
-                              external_dirs: list[str] | None = None) -> None:
-    updates: dict[str, Any] = {}
-    if spec and "/" in spec:
-        provider_id, model_id = spec.split("/", 1)
-        if provider_id and model_id:
-            updates.update(provider_id=provider_id, model_id=model_id)
-    if directory:
-        updates["directory"] = directory
-    if agent:
-        updates["agent"] = agent
-    if not updates and not external_dirs:
-        return
-    for adapter in adapters.values():
-        if getattr(adapter, "kind", "") == "opencode":
-            adapter_updates = dict(updates)
-            if external_dirs:
-                configured = getattr(adapter.settings, "external_directory_allow", [])
-                adapter_updates["external_directory_allow"] = list(dict.fromkeys(
-                    [*configured, *external_dirs]
-                ))
-            adapter.settings = adapter.settings.model_copy(update=adapter_updates)
-
-
-def _apply_workbuddy_overrides(adapters: dict[str, Any], model: str | None) -> None:
-    if not model:
-        return
-    for adapter in adapters.values():
-        if getattr(adapter, "kind", "") != "workbuddy_ipc":
-            continue
-        settings = getattr(adapter, "settings", None)
-        if settings is not None and hasattr(settings, "model"):
-            adapter.settings = settings.model_copy(update={"model": model})
-
-
-def _attach_discussant(adapters: dict[str, Any], worker: str) -> str | None:
-    """为 OpenCode worker 创建只读讨论会话适配器。"""
-    adapter = adapters.get(worker)
-    if getattr(adapter, "kind", "") != "opencode":
-        return None
-    name = f"{worker}_discuss"
-    settings = adapter.settings.model_copy(update={"agent": "plan"})
-    clone = OpenCodeAdapter(name, settings)
-    clone.autonomy_profile = getattr(adapter, "autonomy_profile", "workspace")
-    clone.question_policy = getattr(adapter, "question_policy", "recommended")
-    adapters[name] = clone
-    return name
-
-
-def _apply_question_policy(adapters: dict[str, Any], policy: str) -> None:
-    for adapter in adapters.values():
-        if getattr(adapter, "kind", "") == "opencode":
-            adapter.question_policy = policy
-
-
-def _apply_autonomy(adapters: dict[str, Any], profile: str) -> None:
-    policies = {
-        "supervised": PermissionSettings(
-            allow=["read"], ask=["write", "test", "network", "execute"],
-            deny=["delete", "install"],
-        ),
-        "workspace": PermissionSettings(
-            allow=["read", "write", "test", "execute"],
-            ask=["network", "install"], deny=["delete"],
-        ),
-        "full": PermissionSettings(
-            allow=["read", "write", "test", "execute", "network", "install"],
-            deny=[],
-        ),
-    }
-    policy = policies.get(profile, policies["workspace"])
-    for adapter in adapters.values():
-        if getattr(adapter, "kind", "") == "opencode":
-            adapter.autonomy_profile = profile if profile in policies else "workspace"
-        settings = getattr(adapter, "settings", None)
-        if settings is not None and hasattr(settings, "permissions"):
-            adapter.settings = settings.model_copy(update={"permissions": policy})
-
-
 def _derive_workflow(store: Store, run: Any) -> dict[str, Any]:
     """为没有 workflow 元数据的旧 run 推导检查点。"""
     messages = store.list_messages(run.run_id)
@@ -230,6 +156,16 @@ def _derive_workflow(store: Store, run: Any) -> dict[str, Any]:
         "issues": "", "notes": "", "review": "", "review_result": None,
         "derived": True,
     }
+
+
+def _build_recovery_adapters(cfg: AppConfig, store: Store,
+                             run: Any) -> dict[str, Any]:
+    metadata = run.metadata or {}
+    workflow = metadata.get("workflow") or _derive_workflow(store, run)
+    try:
+        return build_run_adapters(cfg, metadata, workflow)
+    except AdapterError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 def _attach_permission_handlers(adapters: dict[str, Any], run_id: str,
@@ -847,10 +783,11 @@ def create_app(config: AppConfig, store: Store,
         _ensure_not_active(request, run_id)
         cfg: AppConfig = request.app.state.config
         store: Store = request.app.state.store
-        if store.get_run(run_id) is None:
+        run = store.get_run(run_id)
+        if run is None:
             raise HTTPException(404, f"未知 run_id: {run_id}")
         options = payload or ResumeRequest()
-        adapters = build_adapters(cfg)
+        adapters = _build_recovery_adapters(cfg, store, run)
         try:
             conversation = Conversation(store, adapters, run_id=run_id)
         except Exception:
@@ -874,10 +811,11 @@ def create_app(config: AppConfig, store: Store,
         _ensure_not_active(request, run_id)
         cfg: AppConfig = request.app.state.config
         store: Store = request.app.state.store
-        if store.get_run(run_id) is None:
+        run = store.get_run(run_id)
+        if run is None:
             raise HTTPException(404, f"未知 run_id: {run_id}")
         options = payload or WaitRequest()
-        adapters = build_adapters(cfg)
+        adapters = _build_recovery_adapters(cfg, store, run)
         try:
             conversation = Conversation(store, adapters, run_id=run_id)
         except Exception:
@@ -903,9 +841,10 @@ def create_app(config: AppConfig, store: Store,
         _ensure_not_active(request, run_id)
         cfg: AppConfig = request.app.state.config
         store: Store = request.app.state.store
-        if store.get_run(run_id) is None:
+        run = store.get_run(run_id)
+        if run is None:
             raise HTTPException(404, f"未知 run_id: {run_id}")
-        adapters = build_adapters(cfg)
+        adapters = _build_recovery_adapters(cfg, store, run)
         try:
             conversation = Conversation(store, adapters, run_id=run_id)
         except Exception:
@@ -914,6 +853,8 @@ def create_app(config: AppConfig, store: Store,
             raise
         try:
             await conversation.abort_remote()
+        except AdapterError as exc:
+            raise HTTPException(409, str(exc)) from exc
         finally:
             await conversation.close()
         return {"run_id": run_id, "run": _json(store.get_run(run_id))}
@@ -924,9 +865,10 @@ def create_app(config: AppConfig, store: Store,
         _ensure_not_active(request, run_id)
         cfg: AppConfig = request.app.state.config
         store: Store = request.app.state.store
-        if store.get_run(run_id) is None:
+        run = store.get_run(run_id)
+        if run is None:
             raise HTTPException(404, f"未知 run_id: {run_id}")
-        adapters = build_adapters(cfg)
+        adapters = _build_recovery_adapters(cfg, store, run)
         try:
             conversation = Conversation(store, adapters, run_id=run_id)
         except Exception:

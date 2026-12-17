@@ -742,8 +742,10 @@ async def _run_discussion(conversation: Conversation, *,
             )
         stored = conversation.store.get_message(message_id)
         if stored is None:
-            clear_pending()
-            return None
+            raise AdapterError(
+                f"讨论检查点引用的消息不存在：{message_id}；"
+                "无法确认远端执行状态，禁止自动重新提交。"
+            )
         reply = conversation.store.find_reply(message_id)
         if reply is not None:
             return reply.content, reply.message_id

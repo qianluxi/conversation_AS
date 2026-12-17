@@ -881,6 +881,34 @@ def test_discussion_does_not_resend_unknown_pending_message(store: Store) -> Non
     assert state["pending_message_id"] == pending.message_id
 
 
+def test_discussion_missing_pending_message_fails_closed(store: Store) -> None:
+    planner = ScriptedAdapter("planner", ["不应调用"])
+    discussant = ScriptedAdapter("discussant", ["不应调用"])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant},
+        goal="缺失消息",
+    )
+    state = {
+        "enabled": True, "rounds": 0, "converged": None,
+        "pending_round": 1, "pending_proposal": "已保存方案",
+        "pending_proposal_message_id": "msg-a",
+        "pending_kind": "critique", "pending_agent": "discussant",
+        "pending_message_id": "msg_missing", "history": [],
+    }
+
+    with pytest.raises(AdapterError, match="引用的消息不存在"):
+        run(_run_discussion(
+            conversation, planner="planner", discussant="discussant",
+            goal="缺失消息", workspace_context="", inherited_block="",
+            min_rounds=1, max_rounds=1, timeout=None, state=state,
+        ))
+
+    assert planner.calls == []
+    assert discussant.calls == []
+    assert state["pending_message_id"] == "msg_missing"
+
+
 def test_discussion_uses_recovered_pending_reply_without_resending(store: Store) -> None:
     old = store.create_run("旧讨论")
     pending = Message(

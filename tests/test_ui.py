@@ -12,8 +12,16 @@ from agentorchestrator.adapters.base import (
     HealthStatus,
     MessageRef,
 )
+from agentorchestrator.adapters.opencode import OpenCodeAdapter
+from agentorchestrator.adapters import build_adapters
 from agentorchestrator.api.server import create_app
-from agentorchestrator.config import AppConfig, MockSettings, StorageSettings
+from agentorchestrator.cli import _cmd_resume
+from agentorchestrator.config import (
+    AppConfig,
+    MockSettings,
+    OpencodeSettings,
+    StorageSettings,
+)
 from agentorchestrator.messaging.schema import (
     Message,
     MessageStatus,
@@ -29,6 +37,19 @@ def _config(tmp_path: Path) -> AppConfig:
         agents={
             "planner": MockSettings(role="planner"),
             "worker": MockSettings(role="worker"),
+        },
+        storage=StorageSettings(path=str(tmp_path / "ui.db")),
+    )
+
+
+def _opencode_config(tmp_path: Path) -> AppConfig:
+    return AppConfig(
+        agents={
+            "planner": MockSettings(role="planner"),
+            "opencode": OpencodeSettings(
+                base_url="http://127.0.0.1:9", password="",
+                timeout=5, request_timeout=1, poll_interval=0.01,
+            ),
         },
         storage=StorageSettings(path=str(tmp_path / "ui.db")),
     )
@@ -315,99 +336,117 @@ class _QuickAdapter(AgentAdapter):
         return None
 
 
-class _TrackingQuickAdapter(_QuickAdapter):
-    def __init__(self, name: str, reply: str = "", *, block: bool = False) -> None:
-        super().__init__(name, reply, block=block)
-        self.calls: list[str] = []
-
-    async def send_message(self, session_id: str, text: str, *, timeout=None) -> MessageRef:
-        self.calls.append(text)
-        return await super().send_message(session_id, text, timeout=timeout)
-
-
-class _RecoveringQuickAdapter(_TrackingQuickAdapter):
-    async def recover_reply(self, session_id: str, ref: MessageRef) -> AgentReply | None:
-        return AgentReply(
-            session_id=session_id, text=self.reply,
-            provider_message_id="remote-recovered-reply",
-        )
-
-
-def test_unknown_resume_then_continue_reuses_recovered_discussion_reply(
+def test_real_discussant_adapter_is_reconstructed_for_resume(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    config = _config(tmp_path)
+    config = _opencode_config(tmp_path)
     store = Store(config.storage.path)
-    parent = store.create_run("讨论恢复任务")
+    workspace = str(tmp_path / "workspace")
+    Path(workspace).mkdir()
+    parent = store.create_run("真实恢复讨论")
     outgoing = Message(
-        run_id=parent.run_id, from_agent="orchestrator", to_agent="discussant",
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="opencode_discuss",
         content="原始讨论质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
         provider_session_id="ses-discuss", provider_message_id="remote-discussion-1",
         dedupe_key="discussion-pending",
     )
     store.save_message(outgoing)
     store.upsert_binding(SessionBinding(
-        run_id=parent.run_id, agent="discussant", provider="opencode",
+        run_id=parent.run_id, agent="opencode_discuss", provider="opencode",
         provider_session_id="ses-discuss",
     ))
+    workflow = {
+        "goal": "真实恢复讨论", "planner": "planner", "worker": "opencode",
+        "reviewer": "planner", "max_rounds": 1, "min_rounds": 1,
+        "workspace": workspace, "stage": "plan", "round": 0, "plan": "",
+        "work": "", "issues": "", "notes": "", "review": "",
+        "review_result": None, "read_only": False, "verification": None,
+        "analysis_only": False, "requirements": {},
+        "discussion": {
+            "enabled": True, "rounds": 0, "converged": None,
+            "awaiting": "critique", "pending_round": 1,
+            "pending_proposal": "已保存的初始方案",
+            "pending_proposal_message_id": "msg-a",
+            "pending_kind": "critique",
+            "pending_agent": "opencode_discuss",
+            "pending_message_id": outgoing.message_id,
+            "history": [],
+        },
+    }
+    metadata = {
+        "planner": "planner", "worker": "opencode", "reviewer": "planner",
+        "max_rounds": 1, "discussion": True, "discussant": "opencode_discuss",
+        "min_discussion_rounds": 1, "max_discussion_rounds": 1,
+        "analysis_only": False, "opencode_agent": "build", "read_only": False,
+        "workspace": workspace, "opencode_model": "opencode-go/deepseek-v4.1-flash",
+        "external_directory_allow": ["F:/ref"], "autonomy_profile": "supervised",
+        "question_policy": "ask", "workbuddy_model": None, "workflow": workflow,
+    }
     store.update_run(
         parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
-        metadata={
-            "planner": "planner", "worker": "worker", "reviewer": "reviewer",
-            "max_rounds": 1, "discussion": True, "discussant": "discussant",
-            "min_discussion_rounds": 1, "max_discussion_rounds": 1,
-            "analysis_only": False, "opencode_agent": "build", "read_only": False,
-            "workflow": {
-                "goal": "讨论恢复任务", "planner": "planner", "worker": "worker",
-                "reviewer": "reviewer", "max_rounds": 1, "min_rounds": 1,
-                "workspace": None, "stage": "plan", "round": 0, "plan": "",
-                "work": "", "issues": "", "notes": "", "review": "",
-                "review_result": None, "read_only": False, "verification": None,
-                "analysis_only": False, "requirements": {},
-                "discussion": {
-                    "enabled": True, "rounds": 0, "converged": None,
-                    "awaiting": "critique", "pending_round": 1,
-                    "pending_proposal": "已保存的初始方案",
-                    "pending_proposal_message_id": "msg-a",
-                    "pending_kind": "critique",
-                    "pending_agent": "discussant",
-                    "pending_message_id": outgoing.message_id,
-                    "history": [],
-                },
-            },
-        },
+        metadata=metadata,
     )
 
-    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
-    discussant = _RecoveringQuickAdapter(
-        "discussant", "恢复的质疑：保留回滚策略。\nCONSENSUS: YES",
-    )
-    planner = _TrackingQuickAdapter("planner", "最终实施契约")
-    worker = _TrackingQuickAdapter("worker", "执行完成")
-    reviewer = _TrackingQuickAdapter("reviewer", approved)
-    adapters = {
-        "discussant": discussant, "planner": planner,
-        "worker": worker, "reviewer": reviewer,
-    }
-    monkeypatch.setattr(
-        "agentorchestrator.api.server.build_adapters", lambda _cfg: adapters,
-    )
-    monkeypatch.setattr(
-        "agentorchestrator.api.server._attach_discussant",
-        lambda _adapters, _worker: "discussant",
-    )
+    recoveries: list[dict] = []
+    sends: list[tuple[str, str]] = []
+    waits: list[tuple[str, str]] = []
+
+    async def fake_create_session(self, run_id: str, config=None) -> str:
+        return f"ses-{self.name}"
+
+    async def fake_recover_reply(self, session_id: str, ref: MessageRef):
+        recoveries.append({
+            "name": self.name, "agent": self.settings.agent,
+            "provider_id": self.settings.provider_id,
+            "model_id": self.settings.model_id,
+            "directory": self.settings.directory,
+            "external": list(self.settings.external_directory_allow),
+            "autonomy": self.autonomy_profile,
+            "question": self.question_policy,
+        })
+        return AgentReply(
+            session_id=session_id,
+            text="恢复的质疑：保留回滚策略。\nCONSENSUS: YES",
+            provider_message_id="remote-recovered-reply",
+        )
+
+    async def fake_send_message(self, session_id: str, text: str, *,
+                                timeout=None) -> MessageRef:
+        sends.append((self.name, self.settings.agent))
+        return MessageRef(
+            session_id=session_id,
+            message_id=f"{self.name}-out-{len(sends)}",
+        )
+
+    async def fake_wait_response(self, ref: MessageRef, *, timeout=None) -> AgentReply:
+        waits.append((self.name, self.settings.agent))
+        if self.name == "opencode_discuss":
+            return AgentReply(
+                session_id=ref.session_id,
+                text="不应重发的质疑\nCONSENSUS: YES",
+                provider_message_id="remote-discussant-unexpected",
+            )
+        return AgentReply(
+            session_id=ref.session_id, text="执行完成",
+            provider_message_id="remote-worker-reply",
+        )
+
+    monkeypatch.setattr(OpenCodeAdapter, "create_session", fake_create_session)
+    monkeypatch.setattr(OpenCodeAdapter, "recover_reply", fake_recover_reply)
+    monkeypatch.setattr(OpenCodeAdapter, "send_message", fake_send_message)
+    monkeypatch.setattr(OpenCodeAdapter, "wait_response", fake_wait_response)
     app = create_app(config, store)
     try:
         with TestClient(app) as client:
             resumed = client.post(f"/api/runs/{parent.run_id}/resume", json={})
             assert resumed.status_code == 200
             assert resumed.json()["results"][0]["action"] == "recovered"
-
-            parent_data = client.get(f"/api/runs/{parent.run_id}").json()
-            assert parent_data["unfinished_messages"] == []
-            recovered = parent_data["workflow"]["discussion"]
-            assert recovered["pending_reply_status"] == "completed"
-            assert "恢复的质疑" in recovered["pending_reply_text"]
+            assert recoveries == [{
+                "name": "opencode_discuss", "agent": "plan",
+                "provider_id": "opencode-go", "model_id": "deepseek-v4.1-flash",
+                "directory": workspace, "external": ["F:/ref"],
+                "autonomy": "supervised", "question": "ask",
+            }]
 
             response = client.post(f"/api/runs/{parent.run_id}/continue", json={})
             assert response.status_code == 200
@@ -421,16 +460,208 @@ def test_unknown_resume_then_continue_reuses_recovered_discussion_reply(
 
             assert child["run"]["status"] == "completed"
             assert child["run"]["metadata"]["approved"] is True
-            assert discussant.calls == []
+            assert all(name != "opencode_discuss" for name, _ in sends)
+            assert all(name != "opencode_discuss" for name, _ in waits)
+            assert ("opencode", "build") in sends
             assert all(
-                message.to_agent != "discussant"
+                message.to_agent != "opencode_discuss"
                 for message in store.list_messages(child_id)
             )
-            discussion = child["workflow"]["discussion"]
-            assert discussion["history"][0]["critique"] == (
-                "恢复的质疑：保留回滚策略。\nCONSENSUS: YES"
+            assert "恢复的质疑" in child["workflow"]["discussion"]["history"][0]["critique"]
+    finally:
+        store.close()
+
+
+def test_real_discussant_adapter_is_reconstructed_for_wait(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    config = _opencode_config(tmp_path)
+    store = Store(config.storage.path)
+    parent = store.create_run("真实等待恢复")
+    outgoing = Message(
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="opencode_discuss",
+        content="原始讨论质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_session_id="ses-discuss", provider_message_id="remote-wait",
+        dedupe_key="discussion-pending",
+    )
+    store.save_message(outgoing)
+    store.upsert_binding(SessionBinding(
+        run_id=parent.run_id, agent="opencode_discuss", provider="opencode",
+        provider_session_id="ses-discuss",
+    ))
+    store.update_run(
+        parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
+        metadata={
+            "planner": "planner", "worker": "opencode", "reviewer": "planner",
+            "max_rounds": 1, "discussion": True, "discussant": "opencode_discuss",
+            "min_discussion_rounds": 1, "max_discussion_rounds": 1,
+            "analysis_only": False, "read_only": False,
+            "opencode_model": "opencode-go/deepseek-v4.1-flash",
+            "workflow": {
+                "goal": "真实等待恢复", "planner": "planner", "worker": "opencode",
+                "reviewer": "planner", "max_rounds": 1, "workspace": None,
+                "stage": "plan", "round": 0, "plan": "", "work": "",
+                "discussion": {
+                    "enabled": True, "awaiting": "critique", "pending_round": 1,
+                    "pending_message_id": outgoing.message_id,
+                    "pending_kind": "critique",
+                    "pending_agent": "opencode_discuss", "history": [],
+                },
+            },
+        },
+    )
+    seen: list[tuple[str, str, str, str]] = []
+
+    async def fake_wait_response(self, ref: MessageRef, *, timeout=None) -> AgentReply:
+        seen.append((self.name, self.settings.agent,
+                     self.settings.provider_id or "", self.settings.model_id or ""))
+        return AgentReply(
+            session_id=ref.session_id,
+            text="等待恢复的质疑\nCONSENSUS: YES",
+            provider_message_id="remote-wait-reply",
+        )
+
+    monkeypatch.setattr(OpenCodeAdapter, "wait_response", fake_wait_response)
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                f"/api/runs/{parent.run_id}/wait",
+                json={"message_id": outgoing.message_id, "timeout": 5},
             )
-            assert "恢复的质疑" in planner.calls[0]
+            assert response.status_code == 200
+            assert seen == [(
+                "opencode_discuss", "plan",
+                "opencode-go", "deepseek-v4.1-flash",
+            )]
+            assert response.json()["message"]["status"] == "completed"
+            discussion = client.get(f"/api/runs/{parent.run_id}").json()["workflow"]["discussion"]
+            assert discussion["pending_reply_status"] == "completed"
+            assert "等待恢复的质疑" in discussion["pending_reply_text"]
+    finally:
+        store.close()
+
+
+def test_real_discussant_adapter_is_reconstructed_for_release(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    config = _opencode_config(tmp_path)
+    store = Store(config.storage.path)
+    parent = store.create_run("真实释放")
+    outgoing = Message(
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="opencode_discuss",
+        content="原始讨论质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_session_id="ses-discuss", provider_message_id="remote-release",
+        dedupe_key="discussion-pending",
+    )
+    store.save_message(outgoing)
+    store.upsert_binding(SessionBinding(
+        run_id=parent.run_id, agent="opencode_discuss", provider="opencode",
+        provider_session_id="ses-discuss",
+    ))
+    store.update_run(
+        parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
+        metadata={
+            "planner": "planner", "worker": "opencode", "reviewer": "planner",
+            "max_rounds": 1, "discussion": True, "discussant": "opencode_discuss",
+            "min_discussion_rounds": 1, "max_discussion_rounds": 1,
+            "analysis_only": False, "read_only": False,
+            "workflow": {
+                "goal": "真实释放", "planner": "planner", "worker": "opencode",
+                "reviewer": "planner", "max_rounds": 1, "workspace": None,
+                "stage": "plan", "round": 0, "plan": "", "work": "",
+                "discussion": {
+                    "enabled": True, "awaiting": "critique", "pending_round": 1,
+                    "pending_message_id": outgoing.message_id,
+                    "pending_kind": "critique",
+                    "pending_agent": "opencode_discuss", "history": [],
+                },
+            },
+        },
+    )
+    cancelled: list[tuple[str, str, str]] = []
+
+    async def fake_cancel(self, session_id: str, *, timeout=None) -> None:
+        cancelled.append((self.name, self.settings.agent, session_id))
+
+    monkeypatch.setattr(OpenCodeAdapter, "cancel", fake_cancel)
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                f"/api/runs/{parent.run_id}/release",
+                json={"message_id": outgoing.message_id, "force": True},
+            )
+            assert response.status_code == 200
+            assert cancelled == [("opencode_discuss", "plan", "ses-discuss")]
+            assert response.json()["message"]["status"] == "cancelled"
+    finally:
+        store.close()
+
+
+def test_cli_resume_reconstructs_dynamic_discussant(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    config = _opencode_config(tmp_path)
+    store = Store(config.storage.path)
+    parent = store.create_run("CLI 恢复讨论")
+    outgoing = Message(
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="opencode_discuss",
+        content="原始讨论质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_session_id="ses-discuss", provider_message_id="remote-cli",
+        dedupe_key="discussion-pending",
+    )
+    store.save_message(outgoing)
+    store.upsert_binding(SessionBinding(
+        run_id=parent.run_id, agent="opencode_discuss", provider="opencode",
+        provider_session_id="ses-discuss",
+    ))
+    store.update_run(
+        parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
+        metadata={
+            "planner": "planner", "worker": "opencode", "reviewer": "planner",
+            "max_rounds": 1, "discussion": True, "discussant": "opencode_discuss",
+            "min_discussion_rounds": 1, "max_discussion_rounds": 1,
+            "analysis_only": False, "read_only": False,
+            "opencode_model": "opencode-go/deepseek-v4.1-flash",
+            "workflow": {
+                "goal": "CLI 恢复讨论", "planner": "planner", "worker": "opencode",
+                "reviewer": "planner", "max_rounds": 1, "workspace": None,
+                "stage": "plan", "round": 0, "plan": "", "work": "",
+                "discussion": {
+                    "enabled": True, "awaiting": "critique", "pending_round": 1,
+                    "pending_message_id": outgoing.message_id,
+                    "pending_kind": "critique",
+                    "pending_agent": "opencode_discuss", "history": [],
+                },
+            },
+        },
+    )
+    seen: list[tuple[str, str]] = []
+
+    async def fake_recover_reply(self, session_id: str, ref: MessageRef):
+        seen.append((self.name, self.settings.agent))
+        return AgentReply(
+            session_id=session_id, text="CLI 恢复的质疑\nCONSENSUS: YES",
+            provider_message_id="remote-cli-reply",
+        )
+
+    monkeypatch.setattr(OpenCodeAdapter, "recover_reply", fake_recover_reply)
+    initial_adapters = build_adapters(config)
+    try:
+        rc = asyncio.run(_cmd_resume(
+            config, initial_adapters, store,
+            SimpleNamespace(run_id=parent.run_id, timeout=5, resend_unstarted=False),
+        ))
+        assert rc == 0
+        assert seen == [("opencode_discuss", "plan")]
+        message = store.get_message(outgoing.message_id)
+        assert message is not None and message.status is MessageStatus.COMPLETED
+        workflow = store.get_run(parent.run_id).metadata["workflow"]
+        assert workflow["discussion"]["pending_reply_status"] == "completed"
+        assert "CLI 恢复的质疑" in workflow["discussion"]["pending_reply_text"]
     finally:
         store.close()
 

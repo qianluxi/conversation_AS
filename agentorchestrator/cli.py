@@ -16,6 +16,7 @@ from .auth import WorkBuddyAuth
 from .config import AppConfig, MockSettings, load_config
 from .deliverables import render_deliverable
 from .orchestrator.engine import Conversation, format_transcript, run_collaboration
+from .runtime import build_run_adapters
 from .storage.database import Store
 
 
@@ -159,7 +160,17 @@ async def _cmd_run(_config: AppConfig, adapters: dict[str, AgentAdapter],
 
 async def _cmd_resume(_config: AppConfig, adapters: dict[str, AgentAdapter],
                       store: Store, args: argparse.Namespace) -> int:
-    conversation = Conversation(store, adapters, run_id=args.run_id)
+    run = store.get_run(args.run_id)
+    if run is None:
+        raise KeyError(f"未知 run_id: {args.run_id}")
+    metadata = run.metadata or {}
+    workflow = metadata.get("workflow") or {}
+    try:
+        recovery_adapters = build_run_adapters(_config, metadata, workflow)
+    finally:
+        for adapter in adapters.values():
+            await adapter.aclose()
+    conversation = Conversation(store, recovery_adapters, run_id=args.run_id)
     try:
         print(f"run_id = {conversation.run_id}  status = {conversation.run.status.value}"
               f"  phase = {conversation.run.phase.value}")
@@ -180,7 +191,17 @@ async def _cmd_resume(_config: AppConfig, adapters: dict[str, AgentAdapter],
 
 async def _cmd_release(_config: AppConfig, adapters: dict[str, AgentAdapter],
                        store: Store, args: argparse.Namespace) -> int:
-    conversation = Conversation(store, adapters, run_id=args.run_id)
+    run = store.get_run(args.run_id)
+    if run is None:
+        raise KeyError(f"未知 run_id: {args.run_id}")
+    metadata = run.metadata or {}
+    workflow = metadata.get("workflow") or {}
+    try:
+        recovery_adapters = build_run_adapters(_config, metadata, workflow)
+    finally:
+        for adapter in adapters.values():
+            await adapter.aclose()
+    conversation = Conversation(store, recovery_adapters, run_id=args.run_id)
     try:
         message = await conversation.release(args.message_id, force=args.force,
                                              timeout=args.timeout)

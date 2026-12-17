@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.22.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.23.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -184,6 +184,11 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 恢复出已完成的讨论回复时，`/resume`/`/wait` 把回复回填到 workflow，后续继续直接
   复用该回复并推进 critique/proposal/contract，不重新向远端提交；UNKNOWN/
   ACKNOWLEDGED 仍阻断并提示等待，只有 FAILED/CANCELLED 才安全重试；
+- 讨论检查点引用的消息在数据库中不存在时按 fail-closed 处理，禁止自动重新提交；
+- `/resume`、`/wait`、`/release`、`/abort` 及 CLI `resume`/`release` 统一通过
+  `build_run_adapters()` 重建适配器：恢复原 OpenCode 模型、工作目录、执行角色、
+  外部目录、自治权限、提问策略、WorkBuddy 模型，并动态重建 `<worker>_discuss`
+  只读 Discussant；无法重建原 Discussant 时明确拒绝恢复；
 - 实现任务生成 `ImplementationContract`；分析模式生成只读的 `AnalysisBrief`，
   讨论提示同样只要求检查范围、证据要求和分析维度，不提实施步骤；
 - Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施/分析 + 审查返工；
