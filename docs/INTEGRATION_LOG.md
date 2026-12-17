@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.19.2 |
+| 协调器 | conversation_AS 0.6.x ~ 0.20.0 |
 
 ## OpenCode
 
@@ -115,6 +115,8 @@
   的任务。
 - 0.19.2：plan + 不要求代码改动自动进入分析模式；Planner/Worker/Reviewer 使用分析
   提示词，输出改进要点清单，不再把“先列要点”误当作实施契约。
+- 0.20.0：分析模式支持双 Agent 讨论，生成 `AnalysisBrief` 而非实施契约；新增
+  `min_rounds`「最少审查轮数」，首轮 approved 后仍可强制复核，适合系统级审查。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

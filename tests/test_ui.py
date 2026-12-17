@@ -46,6 +46,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "WorkBuddy 模型（Planner / Reviewer）" in page.text
             assert "双 Agent 讨论" in page.text
             assert "最少讨论轮数" in page.text
+            assert "最少审查轮数" in page.text
             assert "自治级别" in page.text
             assert "Agent 提问策略" in page.text
             assert "必须产生代码改动" in page.text
@@ -300,6 +301,22 @@ class _QuickAdapter(AgentAdapter):
 
     async def cancel(self, session_id: str) -> None:
         return None
+
+
+def test_min_rounds_cannot_exceed_max_rounds(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.path)
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/runs", json={
+                "goal": "检查代码", "planner": "planner", "worker": "worker",
+                "min_rounds": 3, "max_rounds": 2,
+            })
+            assert response.status_code == 400
+            assert "最少审查轮数" in response.json()["detail"]
+    finally:
+        store.close()
 
 
 def test_cancel_active_run(tmp_path: Path, monkeypatch) -> None:

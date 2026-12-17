@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.19.2`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.20.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -158,19 +158,22 @@ python -m agentorchestrator release --run-id <id> --message-id <id> --force
 - OpenCode 超时后保留 `provider_message_id` 与会话信息，可继续等待原任务，不重发；
   UI 提供「继续等待 / 核对恢复 / 中止远端 / 强制释放」。
 
-### 3.2 双 Agent 讨论与实施契约
+### 3.2 双 Agent 讨论、分析纲要与审查轮数
 
 UI 默认启用「双 Agent 讨论」（可关闭）：
 
-- Agent A（WorkBuddy/Planner）提出方案、回应质疑、汇总实施契约；
+- Agent A（WorkBuddy/Planner）提出方案、回应质疑、汇总契约；
 - Agent B（独立 OpenCode 只读会话）先读取实际代码，再提出反驳、替代方案和风险；
 - `min_discussion_rounds` 默认 2，`max_discussion_rounds` 默认 5；
 - 达到最少轮数且最新质疑包含 `CONSENSUS: YES` 才提前收敛，否则继续到上限；
 - 讨论达到上限仍未收敛时，协调器以 `discussion_not_converged` 结束，不会让
   Worker 在“契约无效”的情况下自行猜测执行；
 - 收敛后的契约统一以 `CONSENSUS: YES` 结尾，避免模型残留 `NO` 导致 Worker 停摆；
-- 讨论完成后生成 `ImplementationContract`，作为 Worker 的执行依据；
-- Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施 + 审查返工；
+- 实现任务生成 `ImplementationContract`；分析模式生成只读的 `AnalysisBrief`，
+  讨论提示同样只要求检查范围、证据要求和分析维度，不提实施步骤；
+- Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施/分析 + 审查返工；
+- `min_rounds`（界面「最少审查轮数」）默认 1；设为 2 时，即使 Reviewer 首轮
+  approved，也会强制再执行一轮复核后才结束；
 - 讨论会话始终使用 `plan` 只读模式，Worker 默认 `build`；
 - `plan` 且未勾选「必须产生代码改动」时自动进入**分析模式**：Planner/Worker 只输出
   基于代码证据的改进要点，Reviewer 不要求源码改动，避免把“列要点”误判为实施任务；
@@ -192,7 +195,7 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 交付物 md 仍会生成，但它是运行报告，不等同于业务产物。
 
 讨论记录保存在 workflow 和消息中；运行详情新增「双 Agent 讨论」卡片，显示轮数、
-是否收敛和 ImplementationContract。
+是否收敛和 ImplementationContract/AnalysisBrief。
 
 ### 4. 原子完成，消除回复丢失窗口
 
@@ -382,7 +385,8 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
 - 超过 `max_history_chars` 时压缩最旧历史；
 - 上次响应接近限制时，下一次请求自动附加“精简输出”约束；
 - 捕获 `E_PAYLOAD_TOO_LARGE` 后压缩上下文并重试一次；
-- 讨论契约仍然超限时，使用讨论摘要生成降级 ImplementationContract，继续执行；
+- 讨论契约仍然超限时，使用讨论摘要生成降级的 ImplementationContract/AnalysisBrief，
+  继续执行；
 - 仍失败时明确报错，不静默丢失；
 - 交付物 md 超过 120,000 字符时拆分到 `<run_id>.parts/part-NN.md`，主文件保留
   头部和分片链接。

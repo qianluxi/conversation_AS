@@ -627,3 +627,58 @@ def test_analysis_only_prompts_do_not_require_implementation(store: Store) -> No
     assert "只要求分析" in planner.calls[0]
     assert "只读分析执行者" in worker.calls[0]
     assert "不要要求修改代码" in reviewer.calls[0]
+
+
+def test_analysis_discussion_uses_read_only_prompts(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["只读分析计划", "AnalysisBrief 分析纲要"])
+    discussant = ScriptedAdapter("discussant", ["质疑 CONSENSUS: YES"])
+    worker = ScriptedAdapter("worker", ["1. [玩法] 要点 — index.html:1 — 建议"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="审查游戏画面改进点",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="审查游戏画面改进点", analysis_only=True,
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=1, max_discussion_rounds=1,
+    ))
+
+    workflow = conversation.get_workflow()
+    assert result["approved"] is True
+    assert "只读分析前的讨论" in planner.calls[0]
+    assert "AnalysisBrief" in planner.calls[1]
+    assert "独立分析审查者" in discussant.calls[0]
+    assert "不要要求修改代码或实施" in discussant.calls[0]
+    assert workflow["discussion"]["mode"] == "analysis"
+    assert workflow["plan"].startswith("AnalysisBrief 分析纲要")
+
+
+def test_min_rounds_forces_extra_review_after_approval(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["方案"])
+    worker = ScriptedAdapter("worker", ["第一轮完成", "第二轮完善"])
+    reviewer = ScriptedAdapter("reviewer", [approved, approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="至少两轮审查",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=2, min_rounds=2, goal="至少两轮审查",
+    ))
+
+    assert result["approved"] is True
+    assert result["rounds"] == 2
+    assert result["work"] == "第二轮完善"
+    assert len(worker.calls) == 2
+    assert len(reviewer.calls) == 2
+    assert "按设置至少需要审查 2 轮" in worker.calls[1]
+    assert conversation.get_workflow()["round"] == 2

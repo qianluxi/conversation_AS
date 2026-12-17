@@ -52,6 +52,7 @@
   select { width: 100%; }
   .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
   .row-2 { display: grid; grid-template-columns: 1fr 1fr auto auto; gap: 10px; margin-top: 10px; align-items: end; }
+  .run-actions { display: grid; grid-template-columns: 1fr 1fr 1fr auto auto; gap: 10px; margin-top: 10px; align-items: end; }
   button {
     cursor: pointer; background: #1b3a63; border-color: #2f5d94;
     transition: filter .15s, opacity .15s; white-space: nowrap;
@@ -122,7 +123,7 @@
   .empty { color: var(--muted); font-size: 12px; padding: 6px 0; }
   @media (max-width: 980px) {
     main { grid-template-columns: 1fr; }
-    .row, .row-2 { grid-template-columns: 1fr 1fr; }
+    .row, .row-2, .run-actions { grid-template-columns: 1fr 1fr; }
   }
 </style>
 </head>
@@ -169,9 +170,9 @@
         <div>
           <label style="display:flex;align-items:center;gap:8px;text-transform:none">
             <input id="discussion" type="checkbox" style="width:auto" checked>
-            双 Agent 讨论（先只读讨论，再实施）
+            双 Agent 讨论（先只读讨论，再执行）
           </label>
-          <div class="muted" style="margin-top:4px">WorkBuddy 方案 + OpenCode 只读质疑，多轮收敛后生成实施契约。</div>
+          <div class="muted" style="margin-top:4px">WorkBuddy 方案 + OpenCode 只读质疑；实现任务生成实施契约，分析任务生成只读分析纲要。</div>
         </div>
         <div><label>最少讨论轮数</label><input id="minDiscussion" type="number" value="2" min="0" max="10"></div>
         <div><label>最多讨论轮数</label><input id="maxDiscussion" type="number" value="5" min="1" max="10"></div>
@@ -232,13 +233,14 @@
           <div class="muted" style="margin-top:6px">recommended 会自动选择带“推荐/Recommended”的选项；ask 会显示问题卡片。</div>
         </div>
       </div>
-      <div class="row-2">
+      <div class="run-actions">
+        <div><label>最少审查轮数</label><input id="minRounds" type="number" value="1" min="1" max="10"></div>
         <div><label>最大修订轮数</label><input id="maxRounds" type="number" value="2" min="1" max="10"></div>
         <div><label>单次 Agent 响应超时（秒）</label><input id="timeout" type="number" value="3600" min="30" max="7200"></div>
         <button id="healthBtn" class="secondary">检查连接</button>
         <button id="startBtn" class="primary">开始协作</button>
       </div>
-      <div class="muted" style="margin-bottom:8px">超时按 Planner / Worker / Reviewer 每次响应分别计时；长任务建议 3600–7200 秒。</div>
+      <div class="muted" style="margin-bottom:8px">超时按 Planner / Worker / Reviewer 每次响应分别计时；长任务建议 3600–7200 秒。最少审查轮数设为 2 可强制审查通过后再复核一轮。</div>
       <div id="agentStatus" class="agent-grid"></div>
       <div id="startError" class="error"></div>
     </section>
@@ -442,6 +444,12 @@ async function startRun() {
     setError("当前是 plan 只读模式，无法产生代码改动；请改用 build，或取消“必须产生代码改动”。");
     return;
   }
+  const minRounds = Number($("minRounds").value) || 1;
+  const maxRounds = Number($("maxRounds").value) || 2;
+  if (minRounds > maxRounds) {
+    setError("最少审查轮数不能大于最大修订轮数。");
+    return;
+  }
   setError("");
   const externalDirs = parseExternalDirs();
   localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());
@@ -454,6 +462,8 @@ async function startRun() {
   localStorage.setItem("expectedFiles", $("expectedFiles").value.trim());
   localStorage.setItem("autonomyProfile", $("autonomyProfile").value || "workspace");
   localStorage.setItem("questionPolicy", $("questionPolicy").value || "recommended");
+  localStorage.setItem("minRounds", $("minRounds").value || "1");
+  localStorage.setItem("maxRounds", $("maxRounds").value || "2");
   const button = $("startBtn");
   button.disabled = true;
   button.textContent = "启动中…";
@@ -476,7 +486,8 @@ async function startRun() {
       expected_files: parseExpectedFiles(),
       autonomy_profile: $("autonomyProfile").value || "workspace",
       question_policy: $("questionPolicy").value || "recommended",
-      max_rounds: Number($("maxRounds").value) || 2,
+      min_rounds: minRounds,
+      max_rounds: maxRounds,
       timeout: Number($("timeout").value) || 3600,
     };
     const result = await api("/api/runs", { method: "POST", body: JSON.stringify(payload) });
@@ -691,11 +702,12 @@ function renderDiscussion(data) {
   const info = workflow.discussion;
   if (!info || !info.enabled) { box.innerHTML = ""; return; }
   const converged = info.converged === true
-    ? "已收敛" : info.converged === false ? "未收敛（按风险继续）" : "进行中";
+    ? "已收敛" : info.converged === false ? "未收敛（已阻断）" : "进行中";
   const contract = (workflow.plan || "").trim();
+  const contractKind = info.mode === "analysis" ? "AnalysisBrief（分析纲要）" : "ImplementationContract（实施契约）";
   box.innerHTML = `<details class="verify-card">
     <summary>双 Agent 讨论：${Number(info.rounds) || 0} 轮 · ${esc(converged)}</summary>
-    <div class="muted" style="margin:8px 0">讨论消息见「消息」页；以下为生成的 ImplementationContract。</div>
+    <div class="muted" style="margin:8px 0">讨论消息见「消息」页；以下为生成的 ${esc(contractKind)}。</div>
     <pre>${esc(contract.slice(0, 6000))}</pre>
   </details>`;
 }
@@ -922,6 +934,8 @@ async function boot() {
   $("expectedFiles").value = localStorage.getItem("expectedFiles") || "";
   $("autonomyProfile").value = localStorage.getItem("autonomyProfile") || "workspace";
   $("questionPolicy").value = localStorage.getItem("questionPolicy") || "recommended";
+  $("minRounds").value = localStorage.getItem("minRounds") || "1";
+  $("maxRounds").value = localStorage.getItem("maxRounds") || "2";
   $("startBtn").addEventListener("click", startRun);
   $("healthBtn").addEventListener("click", checkHealth);
   try {

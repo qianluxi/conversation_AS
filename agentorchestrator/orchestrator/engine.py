@@ -615,47 +615,83 @@ async def _run_discussion(conversation: Conversation, *,
                            planner: str, discussant: str, goal: str,
                            workspace_context: str, inherited_block: str,
                            min_rounds: int, max_rounds: int,
-                           timeout: float | None) -> tuple[str, dict[str, Any]]:
-    """执行执行前的双 Agent 讨论，返回实施契约与收敛信息。"""
+                           timeout: float | None,
+                           analysis_only: bool = False) -> tuple[str, dict[str, Any]]:
+    """执行执行前的双 Agent 讨论，返回实施契约/分析纲要与收敛信息。"""
     proposal = ""
     critique = ""
     converged = False
     rounds = 0
     for index in range(1, max(1, max_rounds) + 1):
         if index == 1:
-            a_prompt = (
-                "你是 Agent A（方案设计者）。现在处于执行前讨论阶段，"
-                "不是实现阶段；不要修改任何文件。\n"
-                f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                "请提出初始方案，覆盖：架构/技术路线、分阶段步骤、关键取舍、"
-                "风险与验收标准。不要向用户提问。\n"
-                "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
-            )
+            if analysis_only:
+                a_prompt = (
+                    "你是 Agent A（分析方案设计者）。当前是只读分析前的讨论阶段，"
+                    "不是实现阶段；OpenCode 处于只读模式，不要修改任何文件。\n"
+                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                    "请提出分析计划，覆盖：检查范围、必须读取的证据来源、分析维度、"
+                    "要点清单结构、优先级规则与验收标准。不要提出代码修改步骤，"
+                    "不要生成 ImplementationContract，不要向用户提问。\n"
+                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
+                )
+            else:
+                a_prompt = (
+                    "你是 Agent A（方案设计者）。现在处于执行前讨论阶段，"
+                    "不是实现阶段；不要修改任何文件。\n"
+                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                    "请提出初始方案，覆盖：架构/技术路线、分阶段步骤、关键取舍、"
+                    "风险与验收标准。不要向用户提问。\n"
+                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
+                )
         else:
-            a_prompt = (
-                "你是 Agent A（方案设计者）。根据 Agent B 的质疑修订方案；"
-                "不要修改文件。\n"
-                f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
-                "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
-                "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
-            )
+            if analysis_only:
+                a_prompt = (
+                    "你是 Agent A（分析方案设计者）。根据 Agent B 的质疑修订只读分析计划；"
+                    "不要修改文件。\n"
+                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                    f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                    "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改分析计划。"
+                    "不要输出代码修改步骤。"
+                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
+                )
+            else:
+                a_prompt = (
+                    "你是 Agent A（方案设计者）。根据 Agent B 的质疑修订方案；"
+                    "不要修改文件。\n"
+                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                    f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                    "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
+                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
+                )
         proposal_reply = await conversation.ask(
             planner, a_prompt, turn_id=0, timeout=timeout,
             dedupe_key=f"{conversation.run_id}:discussion:{index}:proposal",
             role="planner", phase=RunPhase.ANALYZING,
         )
         proposal = proposal_reply.text
-        b_prompt = (
-            "你是 Agent B（技术质疑者）。当前是执行前讨论阶段，"
-            "OpenCode 处于只读模式；必须先读取工作区实际代码，不得修改文件。\n"
-            f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-            f"【Agent A 方案/修订】\n{proposal[-10000:]}\n"
-            "请提出独立质疑：新发现的问题、反驳点、替代方案、未解决风险。"
-            "不要只表示赞同，也不要重复上一轮。\n"
-            "最后一行只能是 `CONSENSUS: YES`（方案已达到可实施条件）"
-            "或 `CONSENSUS: NO`（仍有重大问题）。"
-        )
+        if analysis_only:
+            b_prompt = (
+                "你是 Agent B（独立分析审查者）。当前是只读分析前的讨论阶段，"
+                "OpenCode 处于只读模式；必须先读取工作区实际代码和文件，不得修改文件。\n"
+                f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                f"【Agent A 分析计划/修订】\n{proposal[-10000:]}\n"
+                "请独立审查分析计划：检查范围是否完整、证据要求是否可执行、"
+                "分析维度与优先级是否有遗漏，指出新证据、反驳点或替代角度。"
+                "不要要求修改代码或实施，不要只表示赞同，也不要重复上一轮。\n"
+                "最后一行只能是 `CONSENSUS: YES`（分析计划已达到可执行条件）"
+                "或 `CONSENSUS: NO`（仍有重大问题）。"
+            )
+        else:
+            b_prompt = (
+                "你是 Agent B（技术质疑者）。当前是执行前讨论阶段，"
+                "OpenCode 处于只读模式；必须先读取工作区实际代码，不得修改文件。\n"
+                f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                f"【Agent A 方案/修订】\n{proposal[-10000:]}\n"
+                "请提出独立质疑：新发现的问题、反驳点、替代方案、未解决风险。"
+                "不要只表示赞同，也不要重复上一轮。\n"
+                "最后一行只能是 `CONSENSUS: YES`（方案已达到可实施条件）"
+                "或 `CONSENSUS: NO`（仍有重大问题）。"
+            )
         critique_reply = await conversation.ask(
             discussant, b_prompt, turn_id=0, timeout=timeout,
             dedupe_key=f"{conversation.run_id}:discussion:{index}:critique",
@@ -666,15 +702,27 @@ async def _run_discussion(conversation: Conversation, *,
         if index >= max(0, min_rounds) and "CONSENSUS: YES" in critique.upper():
             converged = True
             break
-    contract_prompt = (
-        "你是 Agent A（方案设计者）。请把以上讨论收敛为一份 "
-        "ImplementationContract（实施契约），作为后续执行依据。\n"
-        f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-        "必须包含：目标、架构/技术选择、文件与模块清单、分阶段任务、"
-        "测试与验收命令、已知风险与未解决分歧。\n"
-        "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。\n"
-        "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
-    )
+    if analysis_only:
+        contract_prompt = (
+            "你是 Agent A（分析方案设计者）。请把以上讨论收敛为一份 "
+            "AnalysisBrief（只读分析纲要），作为后续分析执行依据。\n"
+            f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+            "必须包含：目标、检查范围、证据要求、分析维度、要点清单格式、"
+            "优先级规则、验收标准、已知限制与未解决分歧。\n"
+            "不要修改文件，不要输出代码修改或实施步骤，不要只复述聊天；"
+            "输出可直接交给只读分析执行者的纲要。\n"
+            "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
+        )
+    else:
+        contract_prompt = (
+            "你是 Agent A（方案设计者）。请把以上讨论收敛为一份 "
+            "ImplementationContract（实施契约），作为后续执行依据。\n"
+            f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+            "必须包含：目标、架构/技术选择、文件与模块清单、分阶段任务、"
+            "测试与验收命令、已知风险与未解决分歧。\n"
+            "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。\n"
+            "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
+        )
     fallback = False
     try:
         contract_reply = await conversation.ask(
@@ -693,20 +741,35 @@ async def _run_discussion(conversation: Conversation, *,
             raise
         log.warning("WorkBuddy 契约响应过大，使用讨论摘要生成降级契约")
         fallback = True
-        contract = (
-            "# ImplementationContract（自动降级）\n\n"
-            f"## 用户目标\n{goal}\n\n"
-            "## 讨论结论（截断）\n"
-            f"{proposal[-4000:]}\n\n"
-            "## 最后质疑与风险\n"
-            f"{critique[-2500:]}\n\n"
-            "## 执行要求\n"
-            "- 依据上述目标与讨论结论实际修改工作区源码，不要只输出文档。\n"
-            "- 先检查当前代码，再实施最小可行变更。\n"
-            "- 完成后运行项目现有测试，并在结果中报告改动与验证输出。\n"
-        )
+        if analysis_only:
+            contract = (
+                "# AnalysisBrief（自动降级）\n\n"
+                f"## 用户目标\n{goal}\n\n"
+                "## 讨论结论（截断）\n"
+                f"{proposal[-4000:]}\n\n"
+                "## 最后质疑与风险\n"
+                f"{critique[-2500:]}\n\n"
+                "## 执行要求\n"
+                "- 依据上述目标与讨论结论实际读取工作区代码，只做分析。\n"
+                "- 输出带文件/行号证据的改进要点，不要修改代码。\n"
+                "- 按优先级组织要点，并在结果中说明证据与限制。\n"
+            )
+        else:
+            contract = (
+                "# ImplementationContract（自动降级）\n\n"
+                f"## 用户目标\n{goal}\n\n"
+                "## 讨论结论（截断）\n"
+                f"{proposal[-4000:]}\n\n"
+                "## 最后质疑与风险\n"
+                f"{critique[-2500:]}\n\n"
+                "## 执行要求\n"
+                "- 依据上述目标与讨论结论实际修改工作区源码，不要只输出文档。\n"
+                "- 先检查当前代码，再实施最小可行变更。\n"
+                "- 完成后运行项目现有测试，并在结果中报告改动与验证输出。\n"
+            )
     if not contract:
-        raise AdapterError("讨论阶段未能形成 ImplementationContract")
+        kind = "AnalysisBrief" if analysis_only else "ImplementationContract"
+        raise AdapterError(f"讨论阶段未能形成 {kind}")
     contract_lines = [
         line for line in contract.splitlines()
         if not line.strip().upper().startswith("CONSENSUS:")
@@ -718,6 +781,7 @@ async def _run_discussion(conversation: Conversation, *,
         "converged": converged,
         "min_rounds": min_rounds,
         "max_rounds": max_rounds,
+        "mode": "analysis" if analysis_only else "implementation",
         "unresolved": "" if converged else "达到讨论上限仍有未解决分歧",
         "contract_fallback": fallback,
     }
@@ -725,7 +789,8 @@ async def _run_discussion(conversation: Conversation, *,
 
 async def run_collaboration(conversation: Conversation, *,
                             planner: str, worker: str, reviewer: str | None = None,
-                            max_rounds: int = 2, goal: str = "",
+                            max_rounds: int = 2, min_rounds: int = 1,
+                            goal: str = "",
                             timeout: float | None = None,
                             workspace: str | None = None,
                             read_only: bool = False,
@@ -745,7 +810,8 @@ async def run_collaboration(conversation: Conversation, *,
     if not workflow:
         workflow = {
             "goal": goal, "planner": planner, "worker": worker, "reviewer": reviewer,
-            "max_rounds": max_rounds, "workspace": workspace,
+            "max_rounds": max_rounds, "min_rounds": min_rounds,
+            "workspace": workspace,
             "stage": "plan", "round": 0, "plan": "", "work": "",
             "issues": "", "notes": "", "review": "", "review_result": None,
             "read_only": read_only, "verification": None,
@@ -763,6 +829,7 @@ async def run_collaboration(conversation: Conversation, *,
         workflow.setdefault("notes", "")
         workflow.setdefault("review", "")
         workflow.setdefault("review_result", None)
+        workflow.setdefault("min_rounds", min_rounds)
         workflow.setdefault("read_only", read_only)
         workflow.setdefault("verification", None)
         workflow.setdefault("discussion", {"enabled": discussion, "rounds": 0,
@@ -793,7 +860,11 @@ async def run_collaboration(conversation: Conversation, *,
     else:
         metadata_extra = {}
 
-    max_rounds = int(workflow.get("max_rounds") or max_rounds)
+    max_rounds = max(1, int(workflow.get("max_rounds") or max_rounds))
+    min_rounds = max(1, int(workflow.get("min_rounds") or min_rounds))
+    min_rounds = min(min_rounds, max_rounds)
+    workflow["max_rounds"] = max_rounds
+    workflow["min_rounds"] = min_rounds
     workspace = workflow.get("workspace") or workspace
     read_only = bool(workflow.get("read_only", read_only))
     workflow["read_only"] = read_only
@@ -849,7 +920,7 @@ async def run_collaboration(conversation: Conversation, *,
     verification_after = (workflow.get("verification") or {}).get("after")
 
     try:
-        if (stage == "plan" and discussion and discussant and not analysis_only
+        if (stage == "plan" and discussion and discussant
                 and not discussion_state.get("done")):
             contract, discussion_info = await _run_discussion(
                 conversation, planner=planner, discussant=discussant,
@@ -858,7 +929,7 @@ async def run_collaboration(conversation: Conversation, *,
                 inherited_block=inherited_block,
                 min_rounds=min_discussion_rounds,
                 max_rounds=max_discussion_rounds,
-                timeout=timeout,
+                timeout=timeout, analysis_only=analysis_only,
             )
             plan = contract
             round_no = max(1, round_no)
@@ -883,7 +954,7 @@ async def run_collaboration(conversation: Conversation, *,
                     "run_id": conversation.run_id, "approved": False,
                     "rounds": 0, "plan": plan, "work": "",
                     "review": "", "review_result": None,
-                    "error": "双 Agent 讨论未收敛；请调整路线/减少分歧后重试，未进入实施",
+                    "error": "双 Agent 讨论未收敛；请调整路线/减少分歧后重试，未进入执行阶段",
                 }
             stage = "work"
         if stage == "plan":
@@ -1145,6 +1216,23 @@ async def run_collaboration(conversation: Conversation, *,
             workflow["review"] = review_reply.text
             workflow["review_result"] = review.model_dump(mode="json")
 
+            if review.decision == "approved" and round_no < min_rounds:
+                issues = (
+                    f"按设置至少需要审查 {min_rounds} 轮。第 {round_no} 轮虽已通过，"
+                    "但不得提前结束；请在保留已通过内容的基础上继续复核与完善，"
+                    "补充新证据、修正薄弱项，避免重复上一轮。"
+                )
+                round_no += 1
+                workflow.update(issues=issues, round=round_no, stage="work", work="")
+                conversation.save_workflow(
+                    workflow, event_type="workflow_min_rounds_continue",
+                )
+                conversation.set_phase(
+                    RunPhase.REVISION_REQUIRED,
+                    event_type="min_rounds_continue",
+                    payload={"round": round_no - 1, "min_rounds": min_rounds},
+                )
+                continue
             if review.decision == "approved":
                 workflow["stage"] = "done"
                 conversation.save_workflow(workflow, event_type="workflow_done")

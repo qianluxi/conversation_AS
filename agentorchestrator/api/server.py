@@ -39,6 +39,7 @@ class StartRunRequest(BaseModel):
     worker: str
     reviewer: str | None = None
     max_rounds: int = Field(default=2, ge=1, le=10)
+    min_rounds: int = Field(default=1, ge=1, le=10)
     timeout: float | None = Field(default=None, gt=0)
     opencode_model: str | None = None
     opencode_directory: str | None = None
@@ -422,6 +423,8 @@ def create_app(config: AppConfig, store: Store,
     async def start_run(payload: StartRunRequest, request: Request) -> dict[str, str]:
         cfg: AppConfig = request.app.state.config
         store: Store = request.app.state.store
+        if payload.min_rounds > payload.max_rounds:
+            raise HTTPException(400, "最少审查轮数不能大于最大修订轮数")
         names = {payload.planner, payload.worker, payload.reviewer or payload.planner}
         missing = [name for name in names if name not in cfg.agents]
         if missing:
@@ -455,7 +458,7 @@ def create_app(config: AppConfig, store: Store,
         analysis_only = payload.analysis_only
         if analysis_only is None:
             analysis_only = payload.opencode_agent == "plan" and not payload.require_code_change
-        discussion_enabled = bool(payload.discussion and not analysis_only)
+        discussion_enabled = bool(payload.discussion)
         discussant = (
             _attach_discussant(adapters, payload.worker) if discussion_enabled else None
         )
@@ -494,6 +497,7 @@ def create_app(config: AppConfig, store: Store,
             "question_policy": payload.question_policy,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, directory)),
             "max_rounds": payload.max_rounds,
+            "min_rounds": payload.min_rounds,
             "timeout": payload.timeout,
             "read_only": payload.opencode_agent == "plan",
         })
@@ -505,6 +509,7 @@ def create_app(config: AppConfig, store: Store,
                     conversation,
                     planner=payload.planner, worker=payload.worker,
                     reviewer=payload.reviewer, max_rounds=payload.max_rounds,
+                    min_rounds=payload.min_rounds,
                     goal=payload.goal, timeout=payload.timeout,
                     workspace=directory,
                     read_only=payload.opencode_agent == "plan",
@@ -598,8 +603,8 @@ def create_app(config: AppConfig, store: Store,
                 parent.metadata.get("requirements") or {}
             ).get("require_code_change")
         discussion_enabled = bool(
-            (parent.metadata.get("discussion") or (workflow.get("discussion") or {}).get("enabled"))
-            and not analysis_only
+            parent.metadata.get("discussion")
+            or (workflow.get("discussion") or {}).get("enabled")
         )
         min_discussion = int(parent.metadata.get("min_discussion_rounds") or 2)
         max_discussion = int(parent.metadata.get("max_discussion_rounds") or 5)
@@ -637,6 +642,9 @@ def create_app(config: AppConfig, store: Store,
             )
         max_rounds = int(parent.metadata.get("max_rounds")
                          or workflow.get("max_rounds") or 2)
+        min_rounds = int(parent.metadata.get("min_rounds")
+                         or workflow.get("min_rounds") or 1)
+        min_rounds = min(max(1, min_rounds), max(1, max_rounds))
         read_only = bool(parent.metadata.get("read_only")
                          or workflow.get("read_only")
                          or agent_name == "plan")
@@ -661,6 +669,7 @@ def create_app(config: AppConfig, store: Store,
             "question_policy": question_policy,
             "deliverable_path": str(deliverable_path(store, conversation.run_id, workspace)),
             "max_rounds": max_rounds,
+            "min_rounds": min_rounds,
             "timeout": parent.metadata.get("timeout"),
             "read_only": read_only,
             "workflow": new_workflow,
@@ -681,7 +690,8 @@ def create_app(config: AppConfig, store: Store,
                 handle.result = await run_collaboration(
                     conversation,
                     planner=planner, worker=worker, reviewer=reviewer,
-                    max_rounds=max_rounds, goal=goal, timeout=timeout,
+                    max_rounds=max_rounds, min_rounds=min_rounds,
+                    goal=goal, timeout=timeout,
                     workspace=workspace, read_only=read_only,
                     verification_excludes=cfg.verification.exclude_dirs,
                     verification_limits=cfg.verification.model_dump(exclude={"exclude_dirs"}),

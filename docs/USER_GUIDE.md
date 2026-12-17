@@ -334,11 +334,15 @@ python -m agentorchestrator --config config.yaml ui
   和 `<run_id>.user.md`（用户摘要：结论/要点/建议）；UI 顶部「用户交付摘要」只显示
   后者，完整内部报告路径在运行详情中展示；
 - 默认启用「双 Agent 讨论」：WorkBuddy 方案 + OpenCode 只读质疑，至少/最多讨论轮数
-  可配置；收敛后生成实施契约，再由 Worker 执行；OpenCode 执行角色默认 `build`；
+  可配置；实现任务收敛后生成实施契约，分析任务生成只读 `AnalysisBrief`，再由 Worker
+  执行；OpenCode 执行角色默认 `build`；
+- 「最少审查轮数」默认 1；设为 2 或以上时，即使首轮已 approved，也会继续执行并复核
+  到指定轮数，适合系统级审查；
 - 「自治级别」控制权限：`supervised` / `workspace` / `full`；
   `workspace` 自动放行工作区读写和白名单测试命令；
 - `plan` 只读模式且未勾选「必须产生代码改动」时，自动按分析任务处理：
   Planner/Worker 输出基于代码证据的改进要点，Reviewer 不会要求源码改动；
+  勾选「双 Agent 讨论」后，分析任务也会先进行只读讨论并生成 `AnalysisBrief`；
 - 「Agent 提问策略」：`recommended` 自动按推荐选项回答，`ask` 在页面作答，
   `reject` 拒绝提问，避免 question 工具长时间等待；
 - 可勾选「必须产生代码改动」并填写「预期交付文件」；协调器会在执行后独立检查，
