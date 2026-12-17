@@ -48,7 +48,7 @@ class StartRunRequest(BaseModel):
     external_directory_allow: list[str] = Field(default_factory=list)
     inherit_deliverable: bool = False
     discussion: bool = False
-    min_discussion_rounds: int = Field(default=2, ge=0, le=10)
+    min_discussion_rounds: int = Field(default=2, ge=1, le=10)
     max_discussion_rounds: int = Field(default=5, ge=1, le=10)
     require_code_change: bool = False
     expected_files: list[str] = Field(default_factory=list)
@@ -425,6 +425,8 @@ def create_app(config: AppConfig, store: Store,
         store: Store = request.app.state.store
         if payload.min_rounds > payload.max_rounds:
             raise HTTPException(400, "最少审查轮数不能大于最大修订轮数")
+        if payload.min_discussion_rounds > payload.max_discussion_rounds:
+            raise HTTPException(400, "最少讨论轮数不能大于最多讨论轮数")
         names = {payload.planner, payload.worker, payload.reviewer or payload.planner}
         missing = [name for name in names if name not in cfg.agents]
         if missing:
@@ -462,6 +464,14 @@ def create_app(config: AppConfig, store: Store,
         discussant = (
             _attach_discussant(adapters, payload.worker) if discussion_enabled else None
         )
+        if discussion_enabled and not discussant:
+            for adapter in adapters.values():
+                await adapter.aclose()
+            raise HTTPException(
+                400,
+                "双 Agent 讨论需要 OpenCode 类型的 Worker 作为独立 Discussant；"
+                "请改用 OpenCode Worker 或关闭讨论",
+            )
         try:
             conversation = Conversation(store, adapters, goal=payload.goal)
         except Exception:
@@ -606,14 +616,27 @@ def create_app(config: AppConfig, store: Store,
             parent.metadata.get("discussion")
             or (workflow.get("discussion") or {}).get("enabled")
         )
-        min_discussion = int(parent.metadata.get("min_discussion_rounds") or 2)
-        max_discussion = int(parent.metadata.get("max_discussion_rounds") or 5)
+        min_discussion = max(1, int(parent.metadata.get("min_discussion_rounds") or 2))
+        max_discussion = max(1, int(parent.metadata.get("max_discussion_rounds") or 5))
+        if min_discussion > max_discussion:
+            for adapter in adapters.values():
+                await adapter.aclose()
+            raise HTTPException(400, "最少讨论轮数不能大于最多讨论轮数")
         requirements = dict(parent.metadata.get("requirements") or {})
         autonomy_profile = parent.metadata.get("autonomy_profile") or "workspace"
         _apply_autonomy(adapters, autonomy_profile)
         question_policy = parent.metadata.get("question_policy") or "recommended"
         _apply_question_policy(adapters, question_policy)
         discussant = _attach_discussant(adapters, worker) if discussion_enabled else None
+        discussion_done = bool((workflow.get("discussion") or {}).get("done"))
+        if discussion_enabled and stage == "plan" and not discussion_done and not discussant:
+            for adapter in adapters.values():
+                await adapter.aclose()
+            raise HTTPException(
+                400,
+                "继续讨论需要 OpenCode 类型的 Worker 作为独立 Discussant；"
+                "请改用 OpenCode Worker 或关闭讨论",
+            )
         try:
             conversation = Conversation(store, adapters, goal=goal)
         except Exception:

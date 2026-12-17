@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -611,64 +612,144 @@ def _acceptance_error(workspace: str | None, requirements: dict[str, Any],
     return None
 
 
+def _parse_consensus(text: str) -> bool | None:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    last = lines[-1]
+    if len(last) >= 2 and last[0] == "`" and last[-1] == "`":
+        last = last[1:-1].strip()
+    normalized = " ".join(last.split()).upper()
+    if normalized == "CONSENSUS: YES":
+        return True
+    if normalized == "CONSENSUS: NO":
+        return False
+    return None
+
+
+def _reply_message_id(reply: AgentReply) -> str:
+    return str((getattr(reply, "metadata", None) or {}).get("stored_message_id") or "")
+
+
 async def _run_discussion(conversation: Conversation, *,
                            planner: str, discussant: str, goal: str,
                            workspace_context: str, inherited_block: str,
                            min_rounds: int, max_rounds: int,
                            timeout: float | None,
-                           analysis_only: bool = False) -> tuple[str, dict[str, Any]]:
+                           analysis_only: bool = False,
+                           state: dict[str, Any] | None = None,
+                           checkpoint: Callable[[dict[str, Any], str], None] | None = None,
+                           ) -> tuple[str, dict[str, Any]]:
     """执行执行前的双 Agent 讨论，返回实施契约/分析纲要与收敛信息。"""
-    proposal = ""
-    critique = ""
-    converged = False
-    rounds = 0
-    for index in range(1, max(1, max_rounds) + 1):
-        if index == 1:
-            if analysis_only:
-                a_prompt = (
-                    "你是 Agent A（分析方案设计者）。当前是只读分析前的讨论阶段，"
-                    "不是实现阶段；OpenCode 处于只读模式，不要修改任何文件。\n"
-                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                    "请提出分析计划，覆盖：检查范围、必须读取的证据来源、分析维度、"
-                    "要点清单结构、优先级规则与验收标准。不要提出代码修改步骤，"
-                    "不要生成 ImplementationContract，不要向用户提问。\n"
-                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
-                )
-            else:
-                a_prompt = (
-                    "你是 Agent A（方案设计者）。现在处于执行前讨论阶段，"
-                    "不是实现阶段；不要修改任何文件。\n"
-                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                    "请提出初始方案，覆盖：架构/技术路线、分阶段步骤、关键取舍、"
-                    "风险与验收标准。不要向用户提问。\n"
-                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
-                )
+    state = state if state is not None else {}
+    history = state.get("history")
+    if not isinstance(history, list):
+        history = []
+        state["history"] = history
+    rounds = max(int(state.get("rounds") or 0), len(history))
+    pending_proposal = str(state.get("pending_proposal") or "")
+    pending_round = int(state.get("pending_round") or 0)
+    proposal = str(state.get("proposal") or pending_proposal or "")
+    critique = str(state.get("critique") or "")
+    converged = state.get("converged") is True
+    consensus = state.get("consensus")
+    if consensus not in (True, False):
+        consensus = None
+    mode = "analysis" if analysis_only else "implementation"
+    state.update(
+        enabled=True, mode=mode,
+        min_rounds=min_rounds, max_rounds=max_rounds,
+    )
+
+    def save_checkpoint(event_type: str) -> None:
+        if checkpoint is not None:
+            checkpoint(state, event_type)
+
+    def discussion_info(fallback: bool) -> dict[str, Any]:
+        return {
+            "rounds": rounds,
+            "converged": converged,
+            "min_rounds": min_rounds,
+            "max_rounds": max_rounds,
+            "mode": mode,
+            "unresolved": "" if converged else "达到讨论上限仍有未解决分歧",
+            "contract_fallback": fallback,
+            "consensus": consensus,
+            "current_round": rounds,
+            "history": history,
+        }
+
+    if state.get("awaiting") == "complete" and state.get("contract"):
+        return str(state["contract"]), discussion_info(bool(state.get("contract_fallback")))
+
+    state["status"] = "running"
+    start = 1 if (converged or rounds >= max(1, max_rounds)) else rounds + 1
+    if pending_proposal and pending_round == start:
+        start = pending_round
+    for index in range(start, max(1, max_rounds) + 1):
+        if converged or index <= rounds:
+            break
+        skip_proposal = bool(pending_proposal and pending_round == index)
+        if skip_proposal:
+            proposal = pending_proposal
+            proposal_message_id = str(state.get("pending_proposal_message_id") or "")
         else:
-            if analysis_only:
-                a_prompt = (
-                    "你是 Agent A（分析方案设计者）。根据 Agent B 的质疑修订只读分析计划；"
-                    "不要修改文件。\n"
-                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                    f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
-                    "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改分析计划。"
-                    "不要输出代码修改步骤。"
-                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
-                )
+            if index == 1:
+                if analysis_only:
+                    a_prompt = (
+                        "你是 Agent A（分析方案设计者）。当前是只读分析前的讨论阶段，"
+                        "不是实现阶段；OpenCode 处于只读模式，不要修改任何文件。\n"
+                        f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                        "请提出分析计划，覆盖：检查范围、必须读取的证据来源、分析维度、"
+                        "要点清单结构、优先级规则与验收标准。不要提出代码修改步骤，"
+                        "不要生成 ImplementationContract，不要向用户提问。\n"
+                        "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
+                    )
+                else:
+                    a_prompt = (
+                        "你是 Agent A（方案设计者）。现在处于执行前讨论阶段，"
+                        "不是实现阶段；不要修改任何文件。\n"
+                        f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                        "请提出初始方案，覆盖：架构/技术路线、分阶段步骤、关键取舍、"
+                        "风险与验收标准。不要向用户提问。\n"
+                        "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 质疑。"
+                    )
             else:
-                a_prompt = (
-                    "你是 Agent A（方案设计者）。根据 Agent B 的质疑修订方案；"
-                    "不要修改文件。\n"
-                    f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                    f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
-                    "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
-                    "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
-                )
-        proposal_reply = await conversation.ask(
-            planner, a_prompt, turn_id=0, timeout=timeout,
-            dedupe_key=f"{conversation.run_id}:discussion:{index}:proposal",
-            role="planner", phase=RunPhase.ANALYZING,
-        )
-        proposal = proposal_reply.text
+                if analysis_only:
+                    a_prompt = (
+                        "你是 Agent A（分析方案设计者）。根据 Agent B 的质疑修订只读分析计划；"
+                        "不要修改文件。\n"
+                        f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                        f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                        "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改分析计划。"
+                        "不要输出代码修改步骤。"
+                        "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
+                    )
+                else:
+                    a_prompt = (
+                        "你是 Agent A（方案设计者）。根据 Agent B 的质疑修订方案；"
+                        "不要修改文件。\n"
+                        f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+                        f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                        "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
+                        "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
+                    )
+            proposal_reply = await conversation.ask(
+                planner, a_prompt, turn_id=0, timeout=timeout,
+                dedupe_key=f"{conversation.run_id}:discussion:{index}:proposal",
+                role="planner", phase=RunPhase.ANALYZING,
+            )
+            proposal = proposal_reply.text
+            proposal_message_id = _reply_message_id(proposal_reply)
+            state.update(
+                pending_proposal=proposal,
+                pending_round=index,
+                pending_proposal_message_id=proposal_message_id,
+                awaiting="critique",
+                current_round=index,
+                proposal=proposal,
+            )
+            save_checkpoint(f"workflow_discussion_proposal_{index}")
         if analysis_only:
             b_prompt = (
                 "你是 Agent B（独立分析审查者）。当前是只读分析前的讨论阶段，"
@@ -698,15 +779,56 @@ async def _run_discussion(conversation: Conversation, *,
             role="discussant", phase=RunPhase.ANALYZING,
         )
         critique = critique_reply.text
+        consensus = _parse_consensus(critique)
         rounds = index
-        if index >= max(0, min_rounds) and "CONSENSUS: YES" in critique.upper():
-            converged = True
+        converged = consensus is True and index >= max(1, min_rounds)
+        history.append(
+            {
+                "round": index,
+                "proposal_message_id": proposal_message_id,
+                "critique_message_id": _reply_message_id(critique_reply),
+                "consensus": consensus,
+                "converged": converged,
+                "proposal": proposal[-4000:],
+                "critique": critique[-4000:],
+            }
+        )
+        state.update(
+            rounds=rounds,
+            current_round=index,
+            proposal=proposal,
+            critique=critique,
+            consensus=consensus,
+            converged=converged,
+            pending_proposal="",
+            pending_round=0,
+            pending_proposal_message_id="",
+            awaiting=(
+                "contract"
+                if converged or rounds >= max(1, max_rounds)
+                else "proposal"
+            ),
+            status="converged" if converged else "running",
+        )
+        save_checkpoint(f"workflow_discussion_critique_{index}")
+        if converged:
             break
+    if not converged:
+        state.update(awaiting="blocked", status="not_converged")
+    contract_context = (
+        f"【Agent A 最终方案/修订】\n{proposal[-10000:]}\n\n"
+        f"【Agent B 最后一轮质疑与确认】\n{critique[-8000:]}\n\n"
+        "【契约编写要求】\n"
+        "- 必须逐项回应 Agent B 最后一轮质疑：已接受的意见写入契约，拒绝的说明理由；\n"
+        "- 明确列出仍未解决的分歧与风险，不得把未解决写成已解决；\n"
+        "- 保留此前已达成一致且影响执行的结论，不要遗漏。\n"
+    )
     if analysis_only:
         contract_prompt = (
             "你是 Agent A（分析方案设计者）。请把以上讨论收敛为一份 "
             "AnalysisBrief（只读分析纲要），作为后续分析执行依据。\n"
             f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+            f"{contract_context}"
             "必须包含：目标、检查范围、证据要求、分析维度、要点清单格式、"
             "优先级规则、验收标准、已知限制与未解决分歧。\n"
             "不要修改文件，不要输出代码修改或实施步骤，不要只复述聊天；"
@@ -718,11 +840,14 @@ async def _run_discussion(conversation: Conversation, *,
             "你是 Agent A（方案设计者）。请把以上讨论收敛为一份 "
             "ImplementationContract（实施契约），作为后续执行依据。\n"
             f"用户目标：{goal}\n{workspace_context}{inherited_block}"
+            f"{contract_context}"
             "必须包含：目标、架构/技术选择、文件与模块清单、分阶段任务、"
             "测试与验收命令、已知风险与未解决分歧。\n"
             "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。\n"
             "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
         )
+    state.update(awaiting="contract", status="converged" if converged else "not_converged")
+    save_checkpoint("workflow_discussion_contract_started")
     fallback = False
     try:
         contract_reply = await conversation.ask(
@@ -776,15 +901,20 @@ async def _run_discussion(conversation: Conversation, *,
     ]
     contract = "\n".join(contract_lines).strip()
     contract += f"\n\nCONSENSUS: {'YES' if converged else 'NO'}"
-    return contract, {
-        "rounds": rounds,
-        "converged": converged,
-        "min_rounds": min_rounds,
-        "max_rounds": max_rounds,
-        "mode": "analysis" if analysis_only else "implementation",
-        "unresolved": "" if converged else "达到讨论上限仍有未解决分歧",
-        "contract_fallback": fallback,
-    }
+    state.update(
+        rounds=rounds,
+        current_round=rounds,
+        proposal=proposal,
+        critique=critique,
+        consensus=consensus,
+        converged=converged,
+        contract=contract,
+        contract_fallback=fallback,
+        awaiting="complete",
+        status="converged" if converged else "not_converged",
+    )
+    save_checkpoint("workflow_discussion_contract")
+    return contract, discussion_info(fallback)
 
 
 async def run_collaboration(conversation: Conversation, *,
@@ -848,12 +978,17 @@ async def run_collaboration(conversation: Conversation, *,
 
     discussion_state = dict(workflow.get("discussion") or {})
     discussion = bool(workflow.get("discussion", {}).get("enabled", discussion))
-    min_discussion_rounds = max(0, int(min_discussion_rounds))
-    max_discussion_rounds = max(min_discussion_rounds, int(max_discussion_rounds))
-    if discussion and discussant and discussant not in conversation.adapters:
-        discussion = False
-        workflow["discussion_error"] = f"讨论 agent 不存在：{discussant}"
-    if not discussion:
+    min_discussion_rounds = max(1, int(min_discussion_rounds))
+    max_discussion_rounds = max(1, int(max_discussion_rounds))
+    if min_discussion_rounds > max_discussion_rounds:
+        raise ValueError("最少讨论轮数不能大于最多讨论轮数")
+    discussion_problem = ""
+    if discussion:
+        if not discussant:
+            discussion_problem = "已开启双 Agent 讨论，但没有可用的独立 Discussant"
+        elif discussant not in conversation.adapters:
+            discussion_problem = f"讨论 agent 不存在：{discussant}"
+    else:
         discussant = None
     if discussant:
         metadata_extra = {"discussant": discussant}
@@ -920,8 +1055,39 @@ async def run_collaboration(conversation: Conversation, *,
     verification_after = (workflow.get("verification") or {}).get("after")
 
     try:
+        if (stage == "plan" and discussion and not discussion_state.get("done")
+                and discussion_problem):
+            workflow["stage"] = "failed"
+            workflow["error"] = "discussion_discussant_unavailable"
+            discussion_state.update(
+                enabled=True, status="failed", awaiting="blocked",
+                error=discussion_problem,
+            )
+            workflow["discussion"] = discussion_state
+            conversation.save_workflow(
+                workflow, event_type="workflow_discussion_discussant_unavailable",
+            )
+            conversation.finish(
+                RunStatus.FAILED, RunPhase.FAILED,
+                {**metadata, "approved": False, "rounds": 0,
+                 "reason": "discussion_discussant_unavailable",
+                 "discussion": discussion_state},
+            )
+            return {
+                "run_id": conversation.run_id, "approved": False,
+                "rounds": 0, "plan": "", "work": "",
+                "review": "", "review_result": None,
+                "error": discussion_problem,
+            }
         if (stage == "plan" and discussion and discussant
                 and not discussion_state.get("done")):
+            def save_discussion_checkpoint(
+                state: dict[str, Any], event_type: str,
+            ) -> None:
+                workflow["discussion"] = state
+                conversation.save_workflow(workflow, event_type=event_type)
+
+            discussion_state["enabled"] = True
             contract, discussion_info = await _run_discussion(
                 conversation, planner=planner, discussant=discussant,
                 goal=str(workflow.get("goal") or goal),
@@ -930,6 +1096,8 @@ async def run_collaboration(conversation: Conversation, *,
                 min_rounds=min_discussion_rounds,
                 max_rounds=max_discussion_rounds,
                 timeout=timeout, analysis_only=analysis_only,
+                state=discussion_state,
+                checkpoint=save_discussion_checkpoint,
             )
             plan = contract
             round_no = max(1, round_no)

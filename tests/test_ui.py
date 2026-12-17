@@ -47,6 +47,9 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "双 Agent 讨论" in page.text
             assert "最少讨论轮数" in page.text
             assert "最少审查轮数" in page.text
+            assert page.text.count('id="discussionEnabled"') == 1
+            assert page.text.count('id="discussionPanel"') == 1
+            assert 'id="discussion"' not in page.text
             assert "自治级别" in page.text
             assert "Agent 提问策略" in page.text
             assert "必须产生代码改动" in page.text
@@ -315,6 +318,31 @@ def test_min_rounds_cannot_exceed_max_rounds(tmp_path: Path) -> None:
             })
             assert response.status_code == 400
             assert "最少审查轮数" in response.json()["detail"]
+    finally:
+        store.close()
+
+
+def test_discussion_request_validation(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.path)
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            invalid_rounds = client.post("/api/runs", json={
+                "goal": "讨论验证", "planner": "planner", "worker": "worker",
+                "discussion": True, "min_discussion_rounds": 3,
+                "max_discussion_rounds": 2,
+            })
+            assert invalid_rounds.status_code == 400
+            assert "最少讨论轮数" in invalid_rounds.json()["detail"]
+
+            unsupported = client.post("/api/runs", json={
+                "goal": "讨论验证", "planner": "planner", "worker": "worker",
+                "discussion": True, "min_discussion_rounds": 1,
+                "max_discussion_rounds": 2,
+            })
+            assert unsupported.status_code == 400
+            assert "OpenCode" in unsupported.json()["detail"]
     finally:
         store.close()
 

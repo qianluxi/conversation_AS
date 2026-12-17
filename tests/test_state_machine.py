@@ -23,7 +23,11 @@ from agentorchestrator.messaging.schema import (
     StepState,
     utc_now,
 )
-from agentorchestrator.orchestrator.engine import Conversation, run_collaboration
+from agentorchestrator.orchestrator.engine import (
+    Conversation,
+    _run_discussion,
+    run_collaboration,
+)
 from agentorchestrator.storage.database import Store
 
 from conftest import run
@@ -244,7 +248,7 @@ def test_required_code_change_is_checked_independently(store: Store) -> None:
 def test_discussion_phase_builds_contract_and_worker_executes(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["初始方案", "实施契约"])
-    discussant = ScriptedAdapter("discussant", ["质疑 CONSENSUS: YES"])
+    discussant = ScriptedAdapter("discussant", ["质疑\nCONSENSUS: YES"])
     worker = ScriptedAdapter("worker", ["完成"])
     reviewer = ScriptedAdapter("reviewer", [approved])
     conversation = Conversation(
@@ -559,7 +563,7 @@ class PayloadFailPlanner(ScriptedAdapter):
 def test_discussion_without_consensus_blocks_before_worker(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["初始方案", "未生效契约"])
-    discussant = ScriptedAdapter("discussant", ["仍有分歧 CONSENSUS: NO"])
+    discussant = ScriptedAdapter("discussant", ["仍有分歧\nCONSENSUS: NO"])
     worker = ScriptedAdapter("worker", ["不应执行"])
     reviewer = ScriptedAdapter("reviewer", [approved])
     conversation = Conversation(
@@ -585,7 +589,7 @@ def test_discussion_without_consensus_blocks_before_worker(store: Store) -> None
 def test_discussion_contract_falls_back_when_workbuddy_payload_too_large(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = PayloadFailPlanner("planner", ["初始方案"])
-    discussant = ScriptedAdapter("discussant", ["质疑 CONSENSUS: YES"])
+    discussant = ScriptedAdapter("discussant", ["质疑\nCONSENSUS: YES"])
     worker = ScriptedAdapter("worker", ["完成"])
     reviewer = ScriptedAdapter("reviewer", [approved])
     conversation = Conversation(
@@ -632,7 +636,7 @@ def test_analysis_only_prompts_do_not_require_implementation(store: Store) -> No
 def test_analysis_discussion_uses_read_only_prompts(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["只读分析计划", "AnalysisBrief 分析纲要"])
-    discussant = ScriptedAdapter("discussant", ["质疑 CONSENSUS: YES"])
+    discussant = ScriptedAdapter("discussant", ["质疑\nCONSENSUS: YES"])
     worker = ScriptedAdapter("worker", ["1. [玩法] 要点 — index.html:1 — 建议"])
     reviewer = ScriptedAdapter("reviewer", [approved])
     conversation = Conversation(
@@ -682,3 +686,229 @@ def test_min_rounds_forces_extra_review_after_approval(store: Store) -> None:
     assert len(reviewer.calls) == 2
     assert "按设置至少需要审查 2 轮" in worker.calls[1]
     assert conversation.get_workflow()["round"] == 2
+
+
+def test_discussion_two_rounds_revises_and_passes_last_critique_to_contract(
+    store: Store,
+) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["初始方案 v1", "修订方案 v2", "最终实施契约"])
+    discussant = ScriptedAdapter(
+        "discussant",
+        [
+            "第一轮发现：必须补充回滚策略。\nCONSENSUS: NO",
+            "第二轮确认：回滚策略已补齐，但需保留灰度限制。\nCONSENSUS: YES",
+        ],
+    )
+    worker = ScriptedAdapter("worker", ["按契约完成"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="多轮讨论后实施",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="多轮讨论后实施",
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=2, max_discussion_rounds=3,
+    ))
+
+    workflow = conversation.get_workflow()
+    discussion = workflow["discussion"]
+    assert result["approved"] is True
+    assert len(planner.calls) == 3
+    assert len(discussant.calls) == 2
+    assert "回滚策略" in planner.calls[1]
+    assert "初始方案 v1" in discussant.calls[0]
+    assert "修订方案 v2" in discussant.calls[1]
+    assert "修订方案 v2" in planner.calls[2]
+    assert "灰度限制" in planner.calls[2]
+    assert "最后一轮质疑" in planner.calls[2]
+    assert "最终实施契约" in worker.calls[0]
+    assert discussion["rounds"] == 2
+    assert discussion["converged"] is True
+    assert discussion["awaiting"] == "complete"
+    assert len(discussion["history"]) == 2
+    assert discussion["history"][0]["consensus"] is False
+    assert discussion["history"][0]["converged"] is False
+    assert discussion["history"][1]["consensus"] is True
+    assert discussion["history"][1]["converged"] is True
+    assert discussion["history"][0]["critique_message_id"]
+    assert discussion["history"][1]["proposal_message_id"]
+    events = {event.event_type for event in store.list_events(conversation.run_id)}
+    for expected in (
+        "workflow_discussion_proposal_1",
+        "workflow_discussion_critique_1",
+        "workflow_discussion_proposal_2",
+        "workflow_discussion_critique_2",
+        "workflow_discussion_contract",
+    ):
+        assert expected in events
+
+
+def test_discussion_rejects_consensus_yes_in_body_when_last_line_no(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["初始方案", "未生效契约"])
+    discussant = ScriptedAdapter(
+        "discussant",
+        ["正文示例 CONSENSUS: YES 只是引用。\n仍有重大问题。\nCONSENSUS: NO"],
+    )
+    worker = ScriptedAdapter("worker", ["不应执行"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="严格共识解析",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="严格共识解析",
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=1, max_discussion_rounds=1,
+    ))
+
+    assert result["approved"] is False
+    assert "未收敛" in result["error"]
+    assert worker.calls == []
+    assert conversation.get_workflow()["plan"].endswith("CONSENSUS: NO")
+
+
+def test_discussion_missing_discussant_fails_instead_of_skipping(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["不应生成方案"])
+    worker = ScriptedAdapter("worker", ["不应执行"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="讨论缺少 discussant",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="讨论缺少 discussant",
+        discussion=True,
+    ))
+
+    assert result["approved"] is False
+    assert "Discussant" in result["error"]
+    assert planner.calls == []
+    assert worker.calls == []
+    workflow = conversation.get_workflow()
+    assert workflow["error"] == "discussion_discussant_unavailable"
+    assert workflow["stage"] == "failed"
+
+
+def test_discussion_resumes_pending_proposal_from_checkpoint(store: Store) -> None:
+    planner = ScriptedAdapter("planner", ["实施契约"])
+    discussant = ScriptedAdapter("discussant", ["基于已保存方案确认。\nCONSENSUS: YES"])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant},
+        goal="恢复讨论",
+    )
+    state = {
+        "enabled": True,
+        "rounds": 0,
+        "converged": None,
+        "pending_round": 1,
+        "pending_proposal": "已保存的初始方案",
+        "pending_proposal_message_id": "msg-a1",
+        "history": [],
+    }
+    checkpoints: list[str] = []
+
+    def checkpoint(saved: dict, event_type: str) -> None:
+        checkpoints.append(event_type)
+        assert saved["pending_proposal"] or saved["awaiting"] in ("contract", "complete")
+
+    contract, info = run(_run_discussion(
+        conversation, planner="planner", discussant="discussant",
+        goal="恢复讨论", workspace_context="", inherited_block="",
+        min_rounds=1, max_rounds=1, timeout=None,
+        state=state, checkpoint=checkpoint,
+    ))
+
+    assert contract.startswith("实施契约")
+    assert len(discussant.calls) == 1
+    assert "已保存的初始方案" in discussant.calls[0]
+    assert len(planner.calls) == 1
+    assert "已保存的初始方案" in planner.calls[0]
+    assert info["rounds"] == 1
+    assert info["converged"] is True
+    assert state["history"][0]["proposal_message_id"] == "msg-a1"
+    assert "workflow_discussion_critique_1" in checkpoints
+    assert "workflow_discussion_contract" in checkpoints
+
+
+def test_workflow_resumes_discussion_from_saved_state(store: Store) -> None:
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    planner = ScriptedAdapter("planner", ["实施契约"])
+    discussant = ScriptedAdapter("discussant", ["基于检查点确认。\nCONSENSUS: YES"])
+    worker = ScriptedAdapter("worker", ["完成"])
+    reviewer = ScriptedAdapter("reviewer", [approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant,
+         "worker": worker, "reviewer": reviewer},
+        goal="从讨论检查点继续",
+    )
+    conversation.save_workflow(
+        {
+            "goal": "从讨论检查点继续", "planner": "planner", "worker": "worker",
+            "reviewer": "reviewer", "max_rounds": 1, "min_rounds": 1,
+            "workspace": None, "stage": "plan", "round": 0, "plan": "",
+            "work": "", "issues": "", "notes": "", "review": "",
+            "review_result": None, "read_only": False, "verification": None,
+            "discussion": {
+                "enabled": True, "rounds": 0, "converged": None,
+                "pending_round": 1, "pending_proposal": "检查点中的初始方案",
+                "pending_proposal_message_id": "msg-pending",
+                "history": [],
+            },
+            "requirements": {}, "analysis_only": False,
+        },
+        event_type="workflow_created",
+    )
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="从讨论检查点继续",
+        discussion=True, discussant="discussant",
+        min_discussion_rounds=1, max_discussion_rounds=1,
+    ))
+
+    discussion = conversation.get_workflow()["discussion"]
+    assert result["approved"] is True
+    assert len(discussant.calls) == 1
+    assert "检查点中的初始方案" in discussant.calls[0]
+    assert len(planner.calls) == 1
+    assert "检查点中的初始方案" in planner.calls[0]
+    assert discussion["done"] is True
+    assert discussion["rounds"] == 1
+    assert discussion["history"][0]["proposal_message_id"] == "msg-pending"
+
+
+def test_discussion_round_parameters_are_not_silently_adjusted(store: Store) -> None:
+    planner = ScriptedAdapter("planner", ["方案"])
+    discussant = ScriptedAdapter("discussant", ["质疑\nCONSENSUS: YES"])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant},
+        goal="非法轮数",
+    )
+
+    with pytest.raises(ValueError, match="最少讨论轮数"):
+        run(run_collaboration(
+            conversation, planner="planner", worker="planner",
+            max_rounds=1, goal="非法轮数",
+            discussion=True, discussant="discussant",
+            min_discussion_rounds=3, max_discussion_rounds=2,
+        ))
+    assert planner.calls == []
+    assert discussant.calls == []

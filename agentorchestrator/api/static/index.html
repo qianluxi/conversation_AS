@@ -169,12 +169,12 @@
       <div class="row" style="grid-template-columns: 2fr 1fr 1fr">
         <div>
           <label style="display:flex;align-items:center;gap:8px;text-transform:none">
-            <input id="discussion" type="checkbox" style="width:auto" checked>
+            <input id="discussionEnabled" type="checkbox" style="width:auto" checked>
             双 Agent 讨论（先只读讨论，再执行）
           </label>
           <div class="muted" style="margin-top:4px">WorkBuddy 方案 + OpenCode 只读质疑；实现任务生成实施契约，分析任务生成只读分析纲要。</div>
         </div>
-        <div><label>最少讨论轮数</label><input id="minDiscussion" type="number" value="2" min="0" max="10"></div>
+        <div><label>最少讨论轮数</label><input id="minDiscussion" type="number" value="2" min="1" max="10"></div>
         <div><label>最多讨论轮数</label><input id="maxDiscussion" type="number" value="5" min="1" max="10"></div>
       </div>
       <div class="row" style="grid-template-columns: 1fr 1fr">
@@ -266,7 +266,7 @@
       <div id="continueBar"></div>
       <div id="permissions"></div>
       <div id="questions"></div>
-      <div id="discussion"></div>
+      <div id="discussionPanel"></div>
       <div id="verification"></div>
       <div id="finalOutput"></div>
       <div id="review"></div>
@@ -450,12 +450,18 @@ async function startRun() {
     setError("最少审查轮数不能大于最大修订轮数。");
     return;
   }
+  const minDiscussion = Number($("minDiscussion").value) || 2;
+  const maxDiscussion = Number($("maxDiscussion").value) || 5;
+  if (minDiscussion > maxDiscussion) {
+    setError("最少讨论轮数不能大于最多讨论轮数。");
+    return;
+  }
   setError("");
   const externalDirs = parseExternalDirs();
   localStorage.setItem("externalAllowDirs", $("externalAllow").value.trim());
   localStorage.setItem("inheritDeliverable", $("inheritDeliverable").checked ? "1" : "0");
   localStorage.setItem("workbuddyModel", $("workbuddyModel").value || "auto");
-  localStorage.setItem("discussion", $("discussion").checked ? "1" : "0");
+  localStorage.setItem("discussion", $("discussionEnabled").checked ? "1" : "0");
   localStorage.setItem("minDiscussion", $("minDiscussion").value || "2");
   localStorage.setItem("maxDiscussion", $("maxDiscussion").value || "5");
   localStorage.setItem("requireCodeChange", $("requireCodeChange").checked ? "1" : "0");
@@ -479,9 +485,9 @@ async function startRun() {
       workbuddy_model: $("workbuddyModel").value || null,
       external_directory_allow: externalDirs,
       inherit_deliverable: $("inheritDeliverable").checked,
-      discussion: $("discussion").checked,
-      min_discussion_rounds: Number($("minDiscussion").value) || 2,
-      max_discussion_rounds: Number($("maxDiscussion").value) || 5,
+      discussion: $("discussionEnabled").checked,
+      min_discussion_rounds: minDiscussion,
+      max_discussion_rounds: maxDiscussion,
       require_code_change: $("requireCodeChange").checked,
       expected_files: parseExpectedFiles(),
       autonomy_profile: $("autonomyProfile").value || "workspace",
@@ -697,7 +703,7 @@ async function answerQuestion(requestId, label) {
 }
 
 function renderDiscussion(data) {
-  const box = $("discussion");
+  const box = $("discussionPanel");
   const workflow = data.workflow || {};
   const info = workflow.discussion;
   if (!info || !info.enabled) { box.innerHTML = ""; return; }
@@ -927,9 +933,11 @@ async function boot() {
   bindTabs();
   $("externalAllow").value = localStorage.getItem("externalAllowDirs") || "";
   $("inheritDeliverable").checked = localStorage.getItem("inheritDeliverable") === "1";
-  $("discussion").checked = localStorage.getItem("discussion") !== "0";
-  $("minDiscussion").value = localStorage.getItem("minDiscussion") || "2";
-  $("maxDiscussion").value = localStorage.getItem("maxDiscussion") || "5";
+  $("discussionEnabled").checked = localStorage.getItem("discussion") !== "0";
+  const savedMinDiscussion = Number(localStorage.getItem("minDiscussion")) || 2;
+  const savedMaxDiscussion = Number(localStorage.getItem("maxDiscussion")) || 5;
+  $("minDiscussion").value = Math.max(1, savedMinDiscussion);
+  $("maxDiscussion").value = Math.max(1, savedMaxDiscussion);
   $("requireCodeChange").checked = localStorage.getItem("requireCodeChange") === "1";
   $("expectedFiles").value = localStorage.getItem("expectedFiles") || "";
   $("autonomyProfile").value = localStorage.getItem("autonomyProfile") || "workspace";

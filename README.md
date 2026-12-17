@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.20.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.21.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -164,11 +164,20 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 
 - Agent A（WorkBuddy/Planner）提出方案、回应质疑、汇总契约；
 - Agent B（独立 OpenCode 只读会话）先读取实际代码，再提出反驳、替代方案和风险；
-- `min_discussion_rounds` 默认 2，`max_discussion_rounds` 默认 5；
-- 达到最少轮数且最新质疑包含 `CONSENSUS: YES` 才提前收敛，否则继续到上限；
+- 开启讨论时必须有独立 Discussant；当前只有 OpenCode Worker 可派生只读讨论会话，
+  其他 Worker 组合会被 API 明确拒绝，不会静默跳过讨论；
+- `min_discussion_rounds` 默认 2、最小 1，`max_discussion_rounds` 默认 5；
+  `min > max` 会被 UI/API 拒绝，不再静默提升上限；
+- 只解析 Agent B 最后一个非空行，且必须严格等于 `CONSENSUS: YES` 或
+  `CONSENSUS: NO`；正文中出现的 `CONSENSUS: YES` 不会误判为收敛；
+- 达到最少轮数且最后一行为 `CONSENSUS: YES` 才提前收敛，否则继续到上限；
 - 讨论达到上限仍未收敛时，协调器以 `discussion_not_converged` 结束，不会让
   Worker 在“契约无效”的情况下自行猜测执行；
-- 收敛后的契约统一以 `CONSENSUS: YES` 结尾，避免模型残留 `NO` 导致 Worker 停摆；
+- 最终契约提示显式附带 Agent A 最终方案与 Agent B 最后一轮质疑/确认，并要求逐项
+  回应、保留已接受意见、明确未解决分歧；契约末尾统一写入最终 `CONSENSUS`；
+- 每轮方案、质疑、共识与消息 ID 都会写入 `workflow.discussion` 检查点（含
+  `pending_proposal`、`rounds`、`history`、`awaiting`、`contract`），中断后可通过
+  继续/恢复机制从已有检查点接着讨论，不重复已完成节点；
 - 实现任务生成 `ImplementationContract`；分析模式生成只读的 `AnalysisBrief`，
   讨论提示同样只要求检查范围、证据要求和分析维度，不提实施步骤；
 - Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施/分析 + 审查返工；
@@ -194,8 +203,8 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 「预期交付文件」：每行一个相对/绝对路径，执行后必须存在；
 - 交付物 md 仍会生成，但它是运行报告，不等同于业务产物。
 
-讨论记录保存在 workflow 和消息中；运行详情新增「双 Agent 讨论」卡片，显示轮数、
-是否收敛和 ImplementationContract/AnalysisBrief。
+讨论记录保存在 workflow 和消息中，每轮 A/B 节点都有持久化检查点；运行详情新增
+「双 Agent 讨论」卡片，显示轮数、是否收敛和 ImplementationContract/AnalysisBrief。
 
 ### 4. 原子完成，消除回复丢失窗口
 
