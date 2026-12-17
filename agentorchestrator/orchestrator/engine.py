@@ -123,7 +123,8 @@ class Conversation:
     async def ask(self, agent: str, text: str, *, to_agent: str = "orchestrator",
                   turn_id: int | None = None, dedupe_key: str | None = None,
                   timeout: float | None = None, role: str = "worker",
-                  phase: RunPhase | None = None) -> AgentReply:
+                  phase: RunPhase | None = None,
+                  on_created: Callable[[Message], None] | None = None) -> AgentReply:
         adapter = self.adapter(agent)
 
         if dedupe_key:
@@ -152,6 +153,8 @@ class Conversation:
                                            finished_at=None)
                     self.event("message_retry", step_id=step.step_id,
                                payload={"message_id": existing.message_id})
+                    if on_created is not None:
+                        on_created(existing)
                     return await self._dispatch_guarded(existing, binding, adapter, step, timeout)
                 if reply is None:
                     raise RuntimeError(
@@ -203,6 +206,8 @@ class Conversation:
         self.event("step_started", step_id=step.step_id, payload={
             "agent": agent, "turn_id": turn, "role": role,
         })
+        if on_created is not None:
+            on_created(outgoing)
         return await self._dispatch_guarded(outgoing, binding, adapter, step, timeout)
 
     async def _dispatch_guarded(self, outgoing: Message, binding: SessionBinding,
@@ -332,6 +337,25 @@ class Conversation:
             return
         self.store.update_message(message_id, metadata={**stored.metadata, **data})
 
+    def _record_discussion_recovered(self, outgoing_message_id: str,
+                                     reply: AgentReply) -> None:
+        workflow = self.get_workflow()
+        discussion = workflow.get("discussion")
+        if not isinstance(discussion, dict):
+            return
+        if discussion.get("pending_message_id") != outgoing_message_id:
+            return
+        reply_id = str((reply.metadata or {}).get("stored_message_id") or "")
+        discussion.update(
+            pending_reply_message_id=reply_id,
+            pending_reply_text=reply.text[-8000:],
+            pending_reply_status="completed",
+        )
+        workflow["discussion"] = discussion
+        self.save_workflow(
+            workflow, event_type="workflow_discussion_reply_recovered",
+        )
+
     # ---- recovery ---------------------------------------------------------
 
     def get_workflow(self) -> dict[str, Any]:
@@ -410,6 +434,7 @@ class Conversation:
                                 "reason": f"status={message.status.value}"})
                 continue
             completed = self._complete(message, reply, binding, step)
+            self._record_discussion_recovered(message.message_id, completed)
             self.event("message_recovered", step_id=step_id, payload={
                 "message_id": message.message_id, "text": completed.text[:200],
             })
@@ -463,6 +488,7 @@ class Conversation:
             self.store.update_message(message.message_id, error=str(exc))
             raise
         completed = self._complete(message, reply, binding, step)
+        self._record_discussion_recovered(message.message_id, completed)
         self.event("message_recovered", step_id=step_id, payload={
             "message_id": message.message_id, "text": completed.text[:200],
             "action": "continued_wait",
@@ -679,6 +705,62 @@ async def _run_discussion(conversation: Conversation, *,
             "history": history,
         }
 
+    def clear_pending() -> None:
+        state.update(
+            pending_kind="", pending_agent="", pending_message_id="",
+            pending_round=0, pending_dedupe_key="",
+            pending_reply_message_id="", pending_reply_text="",
+            pending_reply_status="",
+        )
+
+    def pending_callback(kind: str, agent_name: str, round_no: int):
+        def callback(message: Message) -> None:
+            state.update(
+                awaiting=kind,
+                pending_kind=kind,
+                pending_agent=agent_name,
+                pending_message_id=message.message_id,
+                pending_round=round_no,
+                pending_dedupe_key=message.dedupe_key or "",
+                pending_reply_message_id="",
+                pending_reply_text="",
+                pending_reply_status="",
+            )
+            save_checkpoint(f"workflow_discussion_pending_{kind}_{round_no}")
+        return callback
+
+    def pending_reply(kind: str, round_no: int) -> tuple[str, str] | None:
+        message_id = str(state.get("pending_message_id") or "")
+        if not message_id:
+            return None
+        if (state.get("pending_kind") != kind
+                or int(state.get("pending_round") or 0) != round_no):
+            raise AdapterError(
+                "讨论检查点存在不匹配的待确认请求"
+                f"（kind={state.get('pending_kind')}, round={state.get('pending_round')}）；"
+                "已停止重发，请先核对原消息。"
+            )
+        stored = conversation.store.get_message(message_id)
+        if stored is None:
+            clear_pending()
+            return None
+        reply = conversation.store.find_reply(message_id)
+        if reply is not None:
+            return reply.content, reply.message_id
+        if (state.get("pending_reply_status") == "completed"
+                and state.get("pending_reply_text")):
+            return (
+                str(state["pending_reply_text"]),
+                str(state.get("pending_reply_message_id") or ""),
+            )
+        if stored.status in (MessageStatus.FAILED, MessageStatus.CANCELLED):
+            clear_pending()
+            return None
+        raise AdapterError(
+            f"讨论请求 {message_id} 当前状态为 {stored.status.value}，"
+            "尚未确认结果；请先等待/恢复原消息，禁止重复提交。"
+        )
+
     if state.get("awaiting") == "complete" and state.get("contract"):
         return str(state["contract"]), discussion_info(bool(state.get("contract_fallback")))
 
@@ -690,7 +772,12 @@ async def _run_discussion(conversation: Conversation, *,
         if converged or index <= rounds:
             break
         skip_proposal = bool(pending_proposal and pending_round == index)
-        if skip_proposal:
+        recovered_proposal = None if skip_proposal else pending_reply("proposal", index)
+        if recovered_proposal is not None:
+            proposal, proposal_message_id = recovered_proposal
+            clear_pending()
+            state.update(awaiting="critique", current_round=index, proposal=proposal)
+        elif skip_proposal:
             proposal = pending_proposal
             proposal_message_id = str(state.get("pending_proposal_message_id") or "")
         else:
@@ -734,22 +821,25 @@ async def _run_discussion(conversation: Conversation, *,
                         "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
                         "结尾保留一行 `CONSENSUS: NO`，等待 Agent B 复检。"
                     )
+            state.update(awaiting="proposal", current_round=index)
             proposal_reply = await conversation.ask(
                 planner, a_prompt, turn_id=0, timeout=timeout,
                 dedupe_key=f"{conversation.run_id}:discussion:{index}:proposal",
                 role="planner", phase=RunPhase.ANALYZING,
+                on_created=pending_callback("proposal", planner, index),
             )
+            clear_pending()
             proposal = proposal_reply.text
             proposal_message_id = _reply_message_id(proposal_reply)
-            state.update(
-                pending_proposal=proposal,
-                pending_round=index,
-                pending_proposal_message_id=proposal_message_id,
-                awaiting="critique",
-                current_round=index,
-                proposal=proposal,
-            )
-            save_checkpoint(f"workflow_discussion_proposal_{index}")
+        state.update(
+            pending_proposal=proposal,
+            pending_round=index,
+            pending_proposal_message_id=proposal_message_id,
+            awaiting="critique",
+            current_round=index,
+            proposal=proposal,
+        )
+        save_checkpoint(f"workflow_discussion_proposal_{index}")
         if analysis_only:
             b_prompt = (
                 "你是 Agent B（独立分析审查者）。当前是只读分析前的讨论阶段，"
@@ -773,12 +863,21 @@ async def _run_discussion(conversation: Conversation, *,
                 "最后一行只能是 `CONSENSUS: YES`（方案已达到可实施条件）"
                 "或 `CONSENSUS: NO`（仍有重大问题）。"
             )
-        critique_reply = await conversation.ask(
-            discussant, b_prompt, turn_id=0, timeout=timeout,
-            dedupe_key=f"{conversation.run_id}:discussion:{index}:critique",
-            role="discussant", phase=RunPhase.ANALYZING,
-        )
-        critique = critique_reply.text
+        recovered_critique = pending_reply("critique", index)
+        if recovered_critique is not None:
+            critique, critique_message_id = recovered_critique
+            clear_pending()
+        else:
+            state.update(awaiting="critique", current_round=index)
+            critique_reply = await conversation.ask(
+                discussant, b_prompt, turn_id=0, timeout=timeout,
+                dedupe_key=f"{conversation.run_id}:discussion:{index}:critique",
+                role="discussant", phase=RunPhase.ANALYZING,
+                on_created=pending_callback("critique", discussant, index),
+            )
+            clear_pending()
+            critique = critique_reply.text
+            critique_message_id = _reply_message_id(critique_reply)
         consensus = _parse_consensus(critique)
         rounds = index
         converged = consensus is True and index >= max(1, min_rounds)
@@ -786,7 +885,7 @@ async def _run_discussion(conversation: Conversation, *,
             {
                 "round": index,
                 "proposal_message_id": proposal_message_id,
-                "critique_message_id": _reply_message_id(critique_reply),
+                "critique_message_id": critique_message_id,
                 "consensus": consensus,
                 "converged": converged,
                 "proposal": proposal[-4000:],
@@ -846,52 +945,60 @@ async def _run_discussion(conversation: Conversation, *,
             "不要修改文件，不要只复述聊天；输出可直接交给执行者的契约。\n"
             "全文控制在 4000 字以内，不要重复讨论全文或大段代码。"
         )
-    state.update(awaiting="contract", status="converged" if converged else "not_converged")
-    save_checkpoint("workflow_discussion_contract_started")
+    pending_contract = pending_reply("contract", rounds)
     fallback = False
-    try:
-        contract_reply = await conversation.ask(
-            planner, contract_prompt, turn_id=0, timeout=timeout,
-            dedupe_key=f"{conversation.run_id}:discussion:contract",
-            role="planner", phase=RunPhase.ANALYZING,
-        )
-        contract = contract_reply.text.strip()
-    except AdapterError as exc:
-        text = str(exc).lower()
-        if not (
-            "payload_too_large" in text
-            or "inline limit" in text
-            or "655360" in text
-        ):
-            raise
-        log.warning("WorkBuddy 契约响应过大，使用讨论摘要生成降级契约")
-        fallback = True
-        if analysis_only:
-            contract = (
-                "# AnalysisBrief（自动降级）\n\n"
-                f"## 用户目标\n{goal}\n\n"
-                "## 讨论结论（截断）\n"
-                f"{proposal[-4000:]}\n\n"
-                "## 最后质疑与风险\n"
-                f"{critique[-2500:]}\n\n"
-                "## 执行要求\n"
-                "- 依据上述目标与讨论结论实际读取工作区代码，只做分析。\n"
-                "- 输出带文件/行号证据的改进要点，不要修改代码。\n"
-                "- 按优先级组织要点，并在结果中说明证据与限制。\n"
+    if pending_contract is not None:
+        contract = pending_contract[0].strip()
+        clear_pending()
+    else:
+        state.update(awaiting="contract", status="converged" if converged else "not_converged")
+        save_checkpoint("workflow_discussion_contract_started")
+        try:
+            contract_reply = await conversation.ask(
+                planner, contract_prompt, turn_id=0, timeout=timeout,
+                dedupe_key=f"{conversation.run_id}:discussion:contract",
+                role="planner", phase=RunPhase.ANALYZING,
+                on_created=pending_callback("contract", planner, rounds),
             )
-        else:
-            contract = (
-                "# ImplementationContract（自动降级）\n\n"
-                f"## 用户目标\n{goal}\n\n"
-                "## 讨论结论（截断）\n"
-                f"{proposal[-4000:]}\n\n"
-                "## 最后质疑与风险\n"
-                f"{critique[-2500:]}\n\n"
-                "## 执行要求\n"
-                "- 依据上述目标与讨论结论实际修改工作区源码，不要只输出文档。\n"
-                "- 先检查当前代码，再实施最小可行变更。\n"
-                "- 完成后运行项目现有测试，并在结果中报告改动与验证输出。\n"
-            )
+            clear_pending()
+            contract = contract_reply.text.strip()
+        except AdapterError as exc:
+            text = str(exc).lower()
+            if not (
+                "payload_too_large" in text
+                or "inline limit" in text
+                or "655360" in text
+            ):
+                raise
+            clear_pending()
+            log.warning("WorkBuddy 契约响应过大，使用讨论摘要生成降级契约")
+            fallback = True
+            if analysis_only:
+                contract = (
+                    "# AnalysisBrief（自动降级）\n\n"
+                    f"## 用户目标\n{goal}\n\n"
+                    "## 讨论结论（截断）\n"
+                    f"{proposal[-4000:]}\n\n"
+                    "## 最后质疑与风险\n"
+                    f"{critique[-2500:]}\n\n"
+                    "## 执行要求\n"
+                    "- 依据上述目标与讨论结论实际读取工作区代码，只做分析。\n"
+                    "- 输出带文件/行号证据的改进要点，不要修改代码。\n"
+                    "- 按优先级组织要点，并在结果中说明证据与限制。\n"
+                )
+            else:
+                contract = (
+                    "# ImplementationContract（自动降级）\n\n"
+                    f"## 用户目标\n{goal}\n\n"
+                    "## 讨论结论（截断）\n"
+                    f"{proposal[-4000:]}\n\n"
+                    "## 最后质疑与风险\n"
+                    f"{critique[-2500:]}\n\n"
+                    "## 执行要求\n"
+                    "- 依据上述目标与讨论结论实际修改工作区源码，不要只输出文档。\n"
+                    "- 先检查当前代码，再实施最小可行变更。\n"
+                    "- 完成后运行项目现有测试，并在结果中报告改动与验证输出。\n"
+                )
     if not contract:
         kind = "AnalysisBrief" if analysis_only else "ImplementationContract"
         raise AdapterError(f"讨论阶段未能形成 {kind}")

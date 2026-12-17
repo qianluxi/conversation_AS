@@ -14,7 +14,13 @@ from agentorchestrator.adapters.base import (
 )
 from agentorchestrator.api.server import create_app
 from agentorchestrator.config import AppConfig, MockSettings, StorageSettings
-from agentorchestrator.messaging.schema import RunPhase, RunStatus
+from agentorchestrator.messaging.schema import (
+    Message,
+    MessageStatus,
+    RunPhase,
+    RunStatus,
+    SessionBinding,
+)
 from agentorchestrator.storage.database import Store
 
 
@@ -50,6 +56,9 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert page.text.count('id="discussionEnabled"') == 1
             assert page.text.count('id="discussionPanel"') == 1
             assert 'id="discussion"' not in page.text
+            assert "讨论进行中" in page.text
+            assert "讨论未收敛，执行已阻断" in page.text
+            assert "仍有未确认消息" in page.text
             assert "自治级别" in page.text
             assert "Agent 提问策略" in page.text
             assert "必须产生代码改动" in page.text
@@ -306,6 +315,126 @@ class _QuickAdapter(AgentAdapter):
         return None
 
 
+class _TrackingQuickAdapter(_QuickAdapter):
+    def __init__(self, name: str, reply: str = "", *, block: bool = False) -> None:
+        super().__init__(name, reply, block=block)
+        self.calls: list[str] = []
+
+    async def send_message(self, session_id: str, text: str, *, timeout=None) -> MessageRef:
+        self.calls.append(text)
+        return await super().send_message(session_id, text, timeout=timeout)
+
+
+class _RecoveringQuickAdapter(_TrackingQuickAdapter):
+    async def recover_reply(self, session_id: str, ref: MessageRef) -> AgentReply | None:
+        return AgentReply(
+            session_id=session_id, text=self.reply,
+            provider_message_id="remote-recovered-reply",
+        )
+
+
+def test_unknown_resume_then_continue_reuses_recovered_discussion_reply(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.path)
+    parent = store.create_run("讨论恢复任务")
+    outgoing = Message(
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="discussant",
+        content="原始讨论质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_session_id="ses-discuss", provider_message_id="remote-discussion-1",
+        dedupe_key="discussion-pending",
+    )
+    store.save_message(outgoing)
+    store.upsert_binding(SessionBinding(
+        run_id=parent.run_id, agent="discussant", provider="opencode",
+        provider_session_id="ses-discuss",
+    ))
+    store.update_run(
+        parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
+        metadata={
+            "planner": "planner", "worker": "worker", "reviewer": "reviewer",
+            "max_rounds": 1, "discussion": True, "discussant": "discussant",
+            "min_discussion_rounds": 1, "max_discussion_rounds": 1,
+            "analysis_only": False, "opencode_agent": "build", "read_only": False,
+            "workflow": {
+                "goal": "讨论恢复任务", "planner": "planner", "worker": "worker",
+                "reviewer": "reviewer", "max_rounds": 1, "min_rounds": 1,
+                "workspace": None, "stage": "plan", "round": 0, "plan": "",
+                "work": "", "issues": "", "notes": "", "review": "",
+                "review_result": None, "read_only": False, "verification": None,
+                "analysis_only": False, "requirements": {},
+                "discussion": {
+                    "enabled": True, "rounds": 0, "converged": None,
+                    "awaiting": "critique", "pending_round": 1,
+                    "pending_proposal": "已保存的初始方案",
+                    "pending_proposal_message_id": "msg-a",
+                    "pending_kind": "critique",
+                    "pending_agent": "discussant",
+                    "pending_message_id": outgoing.message_id,
+                    "history": [],
+                },
+            },
+        },
+    )
+
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    discussant = _RecoveringQuickAdapter(
+        "discussant", "恢复的质疑：保留回滚策略。\nCONSENSUS: YES",
+    )
+    planner = _TrackingQuickAdapter("planner", "最终实施契约")
+    worker = _TrackingQuickAdapter("worker", "执行完成")
+    reviewer = _TrackingQuickAdapter("reviewer", approved)
+    adapters = {
+        "discussant": discussant, "planner": planner,
+        "worker": worker, "reviewer": reviewer,
+    }
+    monkeypatch.setattr(
+        "agentorchestrator.api.server.build_adapters", lambda _cfg: adapters,
+    )
+    monkeypatch.setattr(
+        "agentorchestrator.api.server._attach_discussant",
+        lambda _adapters, _worker: "discussant",
+    )
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            resumed = client.post(f"/api/runs/{parent.run_id}/resume", json={})
+            assert resumed.status_code == 200
+            assert resumed.json()["results"][0]["action"] == "recovered"
+
+            parent_data = client.get(f"/api/runs/{parent.run_id}").json()
+            assert parent_data["unfinished_messages"] == []
+            recovered = parent_data["workflow"]["discussion"]
+            assert recovered["pending_reply_status"] == "completed"
+            assert "恢复的质疑" in recovered["pending_reply_text"]
+
+            response = client.post(f"/api/runs/{parent.run_id}/continue", json={})
+            assert response.status_code == 200
+            child_id = response.json()["run_id"]
+            child = {}
+            for _ in range(200):
+                child = client.get(f"/api/runs/{child_id}").json()
+                if not child["active"]:
+                    break
+                time.sleep(0.05)
+
+            assert child["run"]["status"] == "completed"
+            assert child["run"]["metadata"]["approved"] is True
+            assert discussant.calls == []
+            assert all(
+                message.to_agent != "discussant"
+                for message in store.list_messages(child_id)
+            )
+            discussion = child["workflow"]["discussion"]
+            assert discussion["history"][0]["critique"] == (
+                "恢复的质疑：保留回滚策略。\nCONSENSUS: YES"
+            )
+            assert "恢复的质疑" in planner.calls[0]
+    finally:
+        store.close()
+
+
 def test_min_rounds_cannot_exceed_max_rounds(tmp_path: Path) -> None:
     config = _config(tmp_path)
     store = Store(config.storage.path)
@@ -343,6 +472,56 @@ def test_discussion_request_validation(tmp_path: Path) -> None:
             })
             assert unsupported.status_code == 400
             assert "OpenCode" in unsupported.json()["detail"]
+    finally:
+        store.close()
+
+
+def test_continue_does_not_resend_unknown_discussion_message(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    store = Store(config.storage.path)
+    parent = store.create_run("讨论任务")
+    store.update_run(
+        parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
+        metadata={
+            "planner": "planner", "worker": "worker", "reviewer": "planner",
+            "max_rounds": 1, "discussion": True, "discussant": "discussant",
+            "min_discussion_rounds": 1, "max_discussion_rounds": 2,
+            "workflow": {
+                "goal": "讨论任务", "planner": "planner", "worker": "worker",
+                "reviewer": "planner", "max_rounds": 1, "workspace": None,
+                "stage": "plan", "round": 0, "plan": "", "work": "",
+                "issues": "", "notes": "", "review": "", "review_result": None,
+                "discussion": {
+                    "enabled": True, "rounds": 0, "converged": None,
+                    "awaiting": "critique", "pending_round": 1,
+                    "pending_proposal": "已保存的初始方案",
+                    "pending_kind": "critique",
+                    "pending_agent": "discussant",
+                },
+            },
+        },
+    )
+    pending = Message(
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="discussant",
+        content="原始讨论质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_message_id="remote-discussion-1", dedupe_key="discussion-pending",
+    )
+    store.save_message(pending)
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            detail = client.get(f"/api/runs/{parent.run_id}").json()
+            assert [item["message_id"] for item in detail["unfinished_messages"]] == [
+                pending.message_id
+            ]
+            before_runs = len(store.list_runs(100))
+            before_messages = len(store.list_messages(parent.run_id))
+
+            response = client.post(f"/api/runs/{parent.run_id}/continue", json={})
+            assert response.status_code == 409
+            assert "未确认消息" in response.json()["detail"]
+            assert len(store.list_runs(100)) == before_runs
+            assert len(store.list_messages(parent.run_id)) == before_messages
     finally:
         store.close()
 

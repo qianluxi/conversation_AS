@@ -846,6 +846,178 @@ def test_discussion_resumes_pending_proposal_from_checkpoint(store: Store) -> No
     assert "workflow_discussion_contract" in checkpoints
 
 
+def test_discussion_does_not_resend_unknown_pending_message(store: Store) -> None:
+    planner = ScriptedAdapter("planner", ["不应调用"])
+    discussant = ScriptedAdapter("discussant", ["不应调用"])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant},
+        goal="未知讨论消息",
+    )
+    old = store.create_run("旧讨论")
+    pending = Message(
+        run_id=old.run_id, from_agent="orchestrator", to_agent="discussant",
+        content="旧质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_message_id="remote-discussion-1", dedupe_key="old",
+    )
+    store.save_message(pending)
+    state = {
+        "enabled": True, "rounds": 0, "converged": None,
+        "pending_round": 1, "pending_proposal": "已保存方案",
+        "pending_proposal_message_id": "msg-a",
+        "pending_kind": "critique", "pending_agent": "discussant",
+        "pending_message_id": pending.message_id, "history": [],
+    }
+
+    with pytest.raises(AdapterError, match="尚未确认结果"):
+        run(_run_discussion(
+            conversation, planner="planner", discussant="discussant",
+            goal="未知讨论消息", workspace_context="", inherited_block="",
+            min_rounds=1, max_rounds=1, timeout=None, state=state,
+        ))
+
+    assert planner.calls == []
+    assert discussant.calls == []
+    assert state["pending_message_id"] == pending.message_id
+
+
+def test_discussion_uses_recovered_pending_reply_without_resending(store: Store) -> None:
+    old = store.create_run("旧讨论")
+    pending = Message(
+        run_id=old.run_id, from_agent="orchestrator", to_agent="discussant",
+        content="旧质疑请求", status=MessageStatus.ACKNOWLEDGED, provider="opencode",
+        provider_message_id="remote-discussion-1", dedupe_key="old",
+    )
+    store.save_message(pending)
+    recovered_reply = Message(
+        run_id=old.run_id, from_agent="discussant", to_agent="orchestrator",
+        content="恢复的质疑：必须保留回滚策略。\nCONSENSUS: YES",
+        status=MessageStatus.COMPLETED, reply_to=pending.message_id,
+    )
+    store.complete_exchange(
+        outgoing_message_id=pending.message_id, reply=recovered_reply,
+        step_id=None, run_id=old.run_id, current_turn=0,
+    )
+
+    planner = ScriptedAdapter("planner", ["最终契约"])
+    discussant = ScriptedAdapter("discussant", ["不应重发"])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant},
+        goal="恢复讨论回复",
+    )
+    state = {
+        "enabled": True, "rounds": 0, "converged": None,
+        "pending_round": 1, "pending_proposal": "已保存方案",
+        "pending_proposal_message_id": "msg-a",
+        "pending_kind": "critique", "pending_agent": "discussant",
+        "pending_message_id": pending.message_id, "history": [],
+    }
+
+    contract, info = run(_run_discussion(
+        conversation, planner="planner", discussant="discussant",
+        goal="恢复讨论回复", workspace_context="", inherited_block="",
+        min_rounds=1, max_rounds=1, timeout=None, state=state,
+    ))
+
+    assert contract.startswith("最终契约")
+    assert discussant.calls == []
+    assert len(planner.calls) == 1
+    assert "恢复的质疑" in planner.calls[0]
+    assert "已保存方案" in planner.calls[0]
+    assert info["rounds"] == 1
+    assert info["converged"] is True
+    assert state["history"][0]["critique_message_id"] == recovered_reply.message_id
+    assert state["pending_message_id"] == ""
+    assert state["awaiting"] == "complete"
+
+
+def test_discussion_retries_failed_pending_message(store: Store) -> None:
+    old = store.create_run("旧讨论")
+    failed = Message(
+        run_id=old.run_id, from_agent="orchestrator", to_agent="discussant",
+        content="旧质疑请求", status=MessageStatus.FAILED, provider="opencode",
+        error="mock send failed", dedupe_key="old",
+    )
+    store.save_message(failed)
+    planner = ScriptedAdapter("planner", ["最终契约"])
+    discussant = ScriptedAdapter("discussant", ["重试成功\nCONSENSUS: YES"])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "discussant": discussant},
+        goal="重试讨论",
+    )
+    state = {
+        "enabled": True, "rounds": 0, "converged": None,
+        "pending_round": 1, "pending_proposal": "已保存方案",
+        "pending_proposal_message_id": "msg-a",
+        "pending_kind": "critique", "pending_agent": "discussant",
+        "pending_message_id": failed.message_id, "history": [],
+    }
+
+    contract, info = run(_run_discussion(
+        conversation, planner="planner", discussant="discussant",
+        goal="重试讨论", workspace_context="", inherited_block="",
+        min_rounds=1, max_rounds=1, timeout=None, state=state,
+    ))
+
+    assert contract.startswith("最终契约")
+    assert len(discussant.calls) == 1
+    assert info["converged"] is True
+    assert state["history"][0]["critique_message_id"]
+
+
+class RecoverReplyAdapter(ScriptedAdapter):
+    async def recover_reply(self, session_id: str, ref: MessageRef) -> AgentReply | None:
+        return AgentReply(
+            session_id=session_id,
+            text="恢复的讨论质疑\nCONSENSUS: YES",
+            provider_message_id="remote-reply-1",
+        )
+
+
+def test_resume_backfills_recovered_discussion_reply_into_workflow(store: Store) -> None:
+    parent = store.create_run("恢复讨论消息")
+    outgoing = Message(
+        run_id=parent.run_id, from_agent="orchestrator", to_agent="discussant",
+        content="旧质疑请求", status=MessageStatus.UNKNOWN, provider="opencode",
+        provider_session_id="ses-discuss", provider_message_id="remote-1",
+        dedupe_key="discussion-pending",
+    )
+    store.save_message(outgoing)
+    store.update_run(
+        parent.run_id, status=RunStatus.FAILED, phase=RunPhase.FAILED,
+        metadata={"workflow": {
+            "stage": "plan", "round": 0,
+            "discussion": {
+                "enabled": True, "awaiting": "critique", "pending_round": 1,
+                "pending_proposal": "已保存方案", "pending_kind": "critique",
+                "pending_agent": "discussant",
+                "pending_message_id": outgoing.message_id,
+                "history": [],
+            },
+        }},
+    )
+    store.upsert_binding(SessionBinding(
+        run_id=parent.run_id, agent="discussant", provider="opencode",
+        provider_session_id="ses-discuss",
+    ))
+    conversation = Conversation(
+        store, {"discussant": RecoverReplyAdapter("discussant", [])},
+        run_id=parent.run_id,
+    )
+
+    results = run(conversation.resume())
+
+    assert results[0]["action"] == "recovered"
+    discussion = conversation.get_workflow()["discussion"]
+    assert discussion["pending_message_id"] == outgoing.message_id
+    assert discussion["pending_reply_status"] == "completed"
+    assert "恢复的讨论质疑" in discussion["pending_reply_text"]
+    assert discussion["pending_reply_text"].endswith("CONSENSUS: YES")
+    assert discussion["pending_reply_message_id"]
+
+
 def test_workflow_resumes_discussion_from_saved_state(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["实施契约"])

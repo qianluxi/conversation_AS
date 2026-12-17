@@ -279,6 +279,9 @@ def _run_payload(store: Store, handle: RunHandle | None, run_id: str) -> dict[st
         "active": _is_active(handle),
         "error": handle.error if handle else None,
         "last_error": last_error,
+        "unfinished_messages": [
+            _json(message) for message in store.list_unfinished_messages(run_id)
+        ],
         "final_output": final_output,
         "user_summary": user_summary,
         "result": handle.result if handle else None,
@@ -555,6 +558,17 @@ def create_app(config: AppConfig, store: Store,
         parent = store.get_run(run_id)
         if parent is None:
             raise HTTPException(404, f"未知 run_id: {run_id}")
+        unfinished = store.list_unfinished_messages(run_id)
+        if unfinished:
+            sample = ", ".join(
+                f"{item.message_id}={item.status.value}" for item in unfinished[:3]
+            )
+            raise HTTPException(
+                409,
+                "父任务仍有未确认消息"
+                f"（{sample}）；请先在待处理/隔离消息中继续等待、核对恢复或释放，"
+                "不能直接从工作流检查点继续。",
+            )
         workflow = dict((parent.metadata or {}).get("workflow")
                         or _derive_workflow(store, parent))
         stage = workflow.get("stage")

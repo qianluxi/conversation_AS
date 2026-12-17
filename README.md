@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.21.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.22.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -178,6 +178,12 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 每轮方案、质疑、共识与消息 ID 都会写入 `workflow.discussion` 检查点（含
   `pending_proposal`、`rounds`、`history`、`awaiting`、`contract`），中断后可通过
   继续/恢复机制从已有检查点接着讨论，不重复已完成节点；
+- 讨论请求发出前另外保存 `pending_kind`、`pending_agent`、`pending_message_id`、
+  `pending_round`；父 run 仍有未确认消息时，`/continue` 返回 409，不创建子 run；
+  先通过 `/resume`、`/wait` 或 `/release` 处理原消息；
+- 恢复出已完成的讨论回复时，`/resume`/`/wait` 把回复回填到 workflow，后续继续直接
+  复用该回复并推进 critique/proposal/contract，不重新向远端提交；UNKNOWN/
+  ACKNOWLEDGED 仍阻断并提示等待，只有 FAILED/CANCELLED 才安全重试；
 - 实现任务生成 `ImplementationContract`；分析模式生成只读的 `AnalysisBrief`，
   讨论提示同样只要求检查范围、证据要求和分析维度，不提实施步骤；
 - Worker 仍按 `max_rounds`（界面「最大修订轮数」）进行实施/分析 + 审查返工；
@@ -203,8 +209,10 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 「预期交付文件」：每行一个相对/绝对路径，执行后必须存在；
 - 交付物 md 仍会生成，但它是运行报告，不等同于业务产物。
 
-讨论记录保存在 workflow 和消息中，每轮 A/B 节点都有持久化检查点；运行详情新增
-「双 Agent 讨论」卡片，显示轮数、是否收敛和 ImplementationContract/AnalysisBrief。
+讨论记录保存在 workflow 和消息中，每轮 A/B 节点都有持久化检查点；运行详情
+「双 Agent 讨论」卡片按状态显示进行中/已收敛/未收敛已阻断/异常终止，并展示当前
+轮次、等待角色、最新方案、最新质疑和 ImplementationContract/AnalysisBrief。存在
+未确认消息时，继续栏提示先在待处理/隔离消息中恢复，不提供直接继续按钮。
 
 ### 4. 原子完成，消除回复丢失窗口
 
@@ -524,7 +532,8 @@ OAuth state 校验、UI Basic Auth、ACP 并发 prompt、OpenCode v2 多候选�
   `verification_unavailable`，不会假装通过。忽略目录（如 `data`、`node_modules`）
   不在文件树指纹范围内。
 - 继续任务会创建新 run，不会原地重开已失败的 terminal run；若要“同 run 续跑”
-  需要进一步放宽状态机，当前不做。
+  需要进一步放宽状态机，当前不做。父 run 有未确认消息时必须先做消息级恢复/释放，
+  不能直接创建子 run 重发；讨论检查点会复用已恢复回复。
 - 生成类任务可能已经写出文件，但仍在跑验证命令；等待超时会标记 UNKNOWN，但不会
   自动中止远端任务。先检查工作目录和时间戳，再用「继续等待」或「核对恢复」；只有
   用户明确选择「中止远端」时才调用远端 abort。

@@ -610,6 +610,16 @@ function renderContinue(run, data) {
     box.innerHTML = "";
     return;
   }
+  const unfinished = data.unfinished_messages || [];
+  if (unfinished.length) {
+    const items = unfinished.slice(0, 3)
+      .map(item => `${esc(item.to_agent)}（${esc(item.status)}）`)
+      .join("、");
+    box.innerHTML = `<div class="continue-bar">
+      <span>仍有未确认消息：${items}。请先在左侧「待处理 / 隔离消息」中继续等待、核对恢复或释放，不能直接继续。</span>
+    </div>`;
+    return;
+  }
   const unknown = stage === "work" && !workflow.work;
   const note = unknown
     ? "上次执行结果未知；继续会重试当前节点（可能已产生文件）。"
@@ -707,14 +717,75 @@ function renderDiscussion(data) {
   const workflow = data.workflow || {};
   const info = workflow.discussion;
   if (!info || !info.enabled) { box.innerHTML = ""; return; }
-  const converged = info.converged === true
-    ? "已收敛" : info.converged === false ? "未收敛（已阻断）" : "进行中";
-  const contract = (workflow.plan || "").trim();
+  const statusLabels = {
+    running: "讨论进行中",
+    converged: "讨论已收敛",
+    not_converged: "讨论未收敛，执行已阻断",
+    failed: "讨论异常终止",
+    interrupted: "讨论已中断，等待恢复",
+    recoverable: "讨论回复已恢复，等待继续",
+  };
+  let status = info.status;
+  if (!status) {
+    status = info.converged === true
+      ? "converged"
+      : info.converged === false
+        ? (info.done ? "not_converged" : "running")
+        : "running";
+  }
+  const pendingResolved = info.pending_reply_status === "completed";
+  if (status === "running" && !data.active) {
+    status = pendingResolved ? "recoverable" : "interrupted";
+  }
+  const label = statusLabels[status] || "等待讨论";
+  const awaitingLabels = {
+    proposal: "等待 Agent A 提案/修订",
+    critique: "等待 Agent B 质疑",
+    contract: "等待 Agent A 汇总契约",
+    blocked: "未收敛，等待人工处理",
+    complete: "讨论完成",
+  };
+  const round = Number(info.current_round ?? info.rounds) || 0;
+  const awaiting = info.awaiting || "";
+  const waitText = awaitingLabels[awaiting] || (awaiting ? `等待 ${awaiting}` : "");
+  const pendingAgent = info.pending_agent || "";
+  const pendingId = info.pending_message_id || "";
+  const pendingReply = String(info.pending_reply_text || "");
+  const proposal = String(
+    (info.pending_kind === "proposal" ? pendingReply : "")
+    || info.proposal || info.pending_proposal || ""
+  ).trim();
+  const critique = String(
+    (info.pending_kind === "critique" ? pendingReply : "")
+    || info.critique || ""
+  ).trim();
+  const contract = String(
+    workflow.plan
+    || (info.pending_kind === "contract" ? pendingReply : "")
+    || info.contract || ""
+  ).trim();
   const contractKind = info.mode === "analysis" ? "AnalysisBrief（分析纲要）" : "ImplementationContract（实施契约）";
-  box.innerHTML = `<details class="verify-card">
-    <summary>双 Agent 讨论：${Number(info.rounds) || 0} 轮 · ${esc(converged)}</summary>
-    <div class="muted" style="margin:8px 0">讨论消息见「消息」页；以下为生成的 ${esc(contractKind)}。</div>
-    <pre>${esc(contract.slice(0, 6000))}</pre>
+  const pendingText = pendingAgent
+    ? `${pendingResolved ? "已恢复回复" : "待确认"}：${pendingAgent}${pendingId ? `（${pendingId}）` : ""}`
+    : "";
+  const stateLine = [waitText, pendingText].filter(Boolean).join("；");
+  const body = [];
+  if (proposal) {
+    body.push(`<div class="muted" style="margin:8px 0 4px">Agent A 最新方案/修订</div><pre>${esc(proposal.slice(0, 6000))}</pre>`);
+  }
+  if (critique) {
+    body.push(`<div class="muted" style="margin:8px 0 4px">Agent B 最新质疑</div><pre>${esc(critique.slice(0, 6000))}</pre>`);
+  }
+  if (contract) {
+    body.push(`<div class="muted" style="margin:8px 0 4px">${esc(contractKind)}</div><pre>${esc(contract.slice(0, 6000))}</pre>`);
+  } else {
+    body.push(`<div class="muted" style="margin:8px 0">尚未生成 ${esc(contractKind)}；讨论消息见「消息」页。</div>`);
+  }
+  const open = data.active && ["running", "recoverable"].includes(status) ? " open" : "";
+  box.innerHTML = `<details class="verify-card"${open}>
+    <summary>双 Agent 讨论：第 ${round} 轮 · ${esc(label)}</summary>
+    <div class="muted" style="margin:8px 0">${esc(stateLine || "等待讨论状态")}</div>
+    ${body.join("")}
   </details>`;
 }
 

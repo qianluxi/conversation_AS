@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.21.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.22.0 |
 
 ## OpenCode
 
@@ -122,6 +122,12 @@
   最终契约提示显式纳入 Agent A 最终方案与 Agent B 最后一轮质疑/确认；讨论按节点
   持久化 `pending_proposal/rounds/history/awaiting/contract`，可从检查点继续；修复
   UI 重复 ID；校验讨论轮数且不再静默调整。
+- 0.22.0：打通讨论检查点与消息级恢复：讨论请求发出前持久化
+  `pending_kind/pending_agent/pending_message_id/pending_round`；`/continue` 在父
+  run 有未确认消息时返回 409，不创建子 run；`/resume` 和 `/wait` 恢复讨论回复后
+  回填 workflow；恢复出 COMPLETED 回复时直接复用而不重发，UNKNOWN/ACKNOWLEDGED
+  继续阻断，FAILED/CANCELLED 才安全重试；UI 按 `discussion.status` 显示讨论状态并
+  展示当前轮次、等待角色、最新方案/质疑与契约，仍有未确认消息时禁用继续按钮。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
