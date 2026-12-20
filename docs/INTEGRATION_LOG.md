@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.30.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.31.0 |
 
 ## OpenCode
 
@@ -159,6 +159,11 @@
   任务截断（可配置/可告警）；混合异常保留全部前置诊断且不改变异常分类；UI 展示
   截断告警与 ACP 回退提示；新增可选 `fallback_acp`，IPC 全部重试耗尽后自动切换
   ACP 长响应通道，并补充对应测试与 UI 诊断集成测试。
+- 0.31.0：修复 ACP 回退会话生命周期：`_mark_unknown` 读取数据库最新 metadata，
+  不再覆盖 `ref` 恢复信息；ACP 保存 task/rpc/session 引用并支持新适配器重连原任务；
+  session 首次切换 ACP 后固定使用 ACP 且每个 session 独立 ACP 适配器；ACP 创建/
+  提交/等待失败保留 IPC 诊断与异常分类；输入预算按最高压缩级别一次性预留；
+  新增真实 ACP 回退、多消息固定通道与重启恢复测试。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

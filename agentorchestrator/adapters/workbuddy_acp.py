@@ -523,13 +523,54 @@ class WorkBuddyAcpAdapter(AgentAdapter):
             raise
         session.state = AcpPhase.WAITING
         return MessageRef(session_id=session_id, message_id=f"acp-{rpc_id}",
-                          metadata={"rpc_id": rpc_id, "task_id": task.task_id})
+                          metadata={"rpc_id": rpc_id, "task_id": task.task_id,
+                                    "acp_session_id": session_id})
+
+    async def _restore_prompt_state(self, ref: MessageRef) -> _PromptState:
+        metadata = ref.metadata or {}
+        rpc_id = metadata.get("rpc_id")
+        task_id = str(metadata.get("task_id") or "")
+        if rpc_id is None or not task_id:
+            raise AdapterError(
+                "ACP 消息引用缺少 rpc_id/task_id，无法恢复原任务"
+            )
+        rpc_int = int(rpc_id)
+        existing = self._prompts.get(rpc_int)
+        if existing is not None:
+            return existing
+        task = await self._wait_task_ready(task_id, deadline_seconds=30)
+        acp_session_id = str(
+            metadata.get("acp_session_id")
+            or metadata.get("fallback_session_id")
+            or ref.session_id
+        )
+        session = self._sessions.get(acp_session_id)
+        if session is None:
+            session = _AcpSession(session_id=acp_session_id, task=task)
+            self._sessions[acp_session_id] = session
+            self._locks.setdefault(acp_session_id, asyncio.Lock())
+        else:
+            session.task = task
+        now = asyncio.get_running_loop().time()
+        state = _PromptState(
+            session_id=acp_session_id, task_id=task_id, rpc_id=rpc_int,
+            future=asyncio.get_running_loop().create_future(),
+            started_at=now, last_activity_at=now, last_event="recover",
+        )
+        self._prompts[rpc_int] = state
+        self._active_by_session[task_id] = state
+        try:
+            await self._ensure_ready(session, self.settings.timeout)
+        except Exception:
+            self._cleanup_prompt(state)
+            raise
+        return state
 
     async def wait_response(self, ref: MessageRef, *, timeout: float | None = None) -> AgentReply:
         rpc_id = ref.metadata.get("rpc_id")
         state = self._prompts.get(int(rpc_id)) if rpc_id is not None else None
         if state is None:
-            raise AdapterError(f"未知的 ACP 消息引用：{ref.message_id}")
+            state = await self._restore_prompt_state(ref)
         session = self._sessions.get(state.session_id)
         limit = timeout if timeout is not None else self.settings.timeout
         inactivity = self.settings.inactivity_timeout
@@ -586,6 +627,48 @@ class WorkBuddyAcpAdapter(AgentAdapter):
             stop_reason=result.get("stopReason"),
             usage=result.get("usage") or {},
             metadata={"rpc_id": state.rpc_id, "task_id": state.task_id},
+        )
+
+    async def recover_reply(self, session_id: str,
+                            ref: MessageRef) -> AgentReply | None:
+        metadata = ref.metadata or {}
+        if metadata.get("rpc_id") is None:
+            return None
+        state = await self._restore_prompt_state(ref)
+        session = self._sessions.get(state.session_id)
+        wait_timeout = min(
+            5.0, max(0.5, float(self.settings.poll_interval or 2.0)),
+        )
+        try:
+            result = await asyncio.wait_for(
+                asyncio.shield(state.future), timeout=wait_timeout,
+            )
+        except asyncio.TimeoutError:
+            self._cleanup_prompt(state)
+            if session is not None:
+                session.state = AcpPhase.IDLE
+            return None
+        except Exception:
+            self._cleanup_prompt(state)
+            if session is not None:
+                session.state = AcpPhase.QUARANTINED
+            raise
+        self._cleanup_prompt(state)
+        if session is not None:
+            session.state = AcpPhase.IDLE
+        lock = self._locks.get(state.session_id)
+        if lock is not None and lock.locked():
+            lock.release()
+        return AgentReply(
+            session_id=state.session_id,
+            text="".join(state.parts).strip(),
+            provider_message_id=ref.message_id,
+            stop_reason=result.get("stopReason"),
+            usage=result.get("usage") or {},
+            metadata={
+                "rpc_id": state.rpc_id, "task_id": state.task_id,
+                "acp_session_id": state.session_id, "recovered": True,
+            },
         )
 
     async def cancel_wait(self, session_id: str) -> None:

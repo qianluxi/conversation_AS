@@ -270,6 +270,12 @@ class Conversation:
 
         return self._complete(outgoing, reply, binding, step)
 
+    def _latest_message_metadata(self, outgoing: Message) -> dict[str, Any]:
+        stored = self.store.get_message(outgoing.message_id)
+        if stored is not None:
+            return dict(stored.metadata or {})
+        return dict(outgoing.metadata or {})
+
     def _mark_unknown(self, outgoing: Message, step: Step | None,
                       exc: Exception, *, phase: str) -> None:
         fields: dict[str, Any] = {
@@ -279,7 +285,7 @@ class Conversation:
         error_payload = getattr(exc, "payload", None)
         if error_payload is not None:
             fields["metadata"] = {
-                **(outgoing.metadata or {}),
+                **self._latest_message_metadata(outgoing),
                 "error_payload": error_payload,
             }
         self.store.update_message(outgoing.message_id, **fields)
@@ -300,7 +306,7 @@ class Conversation:
         error_payload = getattr(exc, "payload", None)
         if error_payload is not None:
             fields["metadata"] = {
-                **(outgoing.metadata or {}),
+                **self._latest_message_metadata(outgoing),
                 "error_payload": error_payload,
             }
         self.store.update_message(outgoing.message_id, **fields)

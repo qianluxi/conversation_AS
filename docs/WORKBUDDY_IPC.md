@@ -140,8 +140,11 @@ workbuddy:
 ```
 
 IPC 四次重试全部超限后自动切换到 ACP 并返回 `fallback_used=acp`，消息诊断中保留
-全部 IPC 尝试记录。WorkBuddy 桌面端后续若提供分块/流式 pipe 或大响应外部存储，
-可替换 `http.fetch` 路径。
+全部 IPC 尝试记录。首次切换后该 session 固定使用 ACP；每个 IPC session 会创建
+独立 ACP 适配器，避免连接串扰。ACP 超时进入 UNKNOWN 时，消息 ref 保留
+`task_id / rpc_id / acp_session_id`，重启后的适配器可重新通过控制面获取 task
+link/token，重连原任务并继续等待/恢复响应。WorkBuddy 桌面端后续若提供分块/流式
+pipe 或大响应外部存储，可替换 `http.fetch` 路径。
 
 ## 已知限制
 

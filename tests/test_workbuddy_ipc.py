@@ -1,11 +1,93 @@
 from __future__ import annotations
 
+import asyncio
+import json
+
+import httpx
 import pytest
 
+from agentorchestrator.adapters.workbuddy_acp import WorkBuddyAcpAdapter
 from agentorchestrator.adapters.workbuddy_ipc import WorkBuddyIpcAdapter
-from agentorchestrator.config import WorkBuddyIpcSettings
+from agentorchestrator.config import WorkBuddyAcpSettings, WorkBuddyIpcSettings
 
-from conftest import run
+from conftest import FakeAuth, run
+
+
+class _QueueStream(httpx.AsyncByteStream):
+    def __init__(self, queue: asyncio.Queue) -> None:
+        self.queue = queue
+
+    async def __aiter__(self):
+        while True:
+            item = await self.queue.get()
+            if item is None:
+                return
+            yield item
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _sse_event(payload: dict) -> bytes:
+    return f"event: message\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+class _FakeAcpHttp(httpx.AsyncBaseTransport):
+    def __init__(self, *, auto_reply: bool = True) -> None:
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.auto_reply = auto_reply
+        self.requests: list[tuple[httpx.Request, dict]] = []
+        self._prompt_counter = 0
+
+    def push(self, payload: dict) -> None:
+        self.queue.put_nowait(_sse_event(payload))
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/openapi/v2/tasks"):
+            return httpx.Response(200, json={"tasks": [], "total": 0})
+        if request.method == "GET" and path.startswith("/openapi/v2/tasks/"):
+            return httpx.Response(200, json={
+                "task_id": "t1", "status": "idle",
+                "link": "https://acp.test/sessions/t1", "token": "tok1",
+            })
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "text/event-stream",
+                    "acp-connection-id": "conn-1",
+                },
+                stream=_QueueStream(self.queue),
+            )
+        body = json.loads(request.content or b"{}")
+        self.requests.append((request, body))
+        if path.endswith("/openapi/v2/tasks"):
+            return httpx.Response(200, json={
+                "task_id": "t1", "status": "idle",
+                "link": "https://acp.test/sessions/t1", "token": "tok1",
+            })
+        method = body.get("method")
+        if method in ("initialize", "session/load"):
+            self.push({"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        elif method == "session/prompt":
+            self._prompt_counter += 1
+            if self.auto_reply:
+                self.push({
+                    "jsonrpc": "2.0", "method": "session/update",
+                    "params": {
+                        "sessionId": "t1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "hello world"},
+                        },
+                    },
+                })
+                self.push({
+                    "jsonrpc": "2.0", "id": body["id"],
+                    "result": {"stopReason": "end_turn", "usage": {"total": 3}},
+                })
+        return httpx.Response(200, json={})
 
 
 def test_parse_sse_extracts_content_and_usage() -> None:
@@ -374,11 +456,12 @@ def test_ipc_compacted_instruction_respects_input_budget() -> None:
     adapter._invoke = fake_invoke  # type: ignore[method-assign]
 
     async def scenario():
-        ref = await adapter.send_message("run-compact-bytes", "任务" * 80)
+        ref = await adapter.send_message("run-compact-bytes", "任务" * 30)
         return await adapter.wait_response(ref)
 
     reply = run(scenario())
     assert reply.text == "OK"
+    assert reply.metadata["task_truncated"] is False
     assert len(captured) == 2
     compacted = captured[1]
     total_bytes = sum(len(item["content"].encode("utf-8")) for item in compacted)
@@ -510,6 +593,198 @@ def test_ipc_falls_back_to_acp_after_all_payload_retries() -> None:
         for call in pipe.calls
     ]
     assert budgets == [2048, 1024, 512, 256]
+
+
+def test_ipc_falls_back_to_real_acp_and_pins_follow_up_messages() -> None:
+    import base64
+
+    class FakeWbipcError(Exception):
+        def __init__(self, code: str, message: str) -> None:
+            super().__init__(f"{code}: {message}")
+            self.code = code
+            self.message = message
+
+    class FakeModule:
+        WbipcError = FakeWbipcError
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.calls.append(request)
+            raise FakeWbipcError(
+                "E_PAYLOAD_TOO_LARGE",
+                "response exceeds inline limit of 655360 bytes",
+            )
+
+    transport = _FakeAcpHttp(auto_reply=True)
+    pipe = FakePipe()
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=transport) as control, \
+                httpx.AsyncClient(transport=transport) as acp:
+            acp_adapter = WorkBuddyAcpAdapter(
+                "workbuddy_acp",
+                WorkBuddyAcpSettings(
+                    base_url="https://control.test", timeout=3, poll_interval=0.01,
+                ),
+                auth=FakeAuth(), control_client=control, acp_client=acp,
+            )
+            adapter = WorkBuddyIpcAdapter(
+                "workbuddy",
+                WorkBuddyIpcSettings(
+                    max_tokens=2048, retry_max_tokens=[1024, 512, 256],
+                ),
+                fallback_adapter=acp_adapter,
+            )
+            adapter._module = FakeModule()
+            adapter._pipe = pipe
+            try:
+                session_id = await adapter.create_session("run-real-acp")
+                first = await adapter.chat(session_id, "第一次请求")
+                second = await adapter.chat(session_id, "第二次请求")
+                return first, second, len(pipe.calls)
+            finally:
+                await adapter.aclose()
+
+    first, second, ipc_calls = run(scenario())
+    assert first.text == "hello world"
+    assert second.text == "hello world"
+    assert ipc_calls == 4
+    assert first.metadata["fallback_used"] == "acp"
+    assert len(first.metadata["ipc_diagnostics"]) == 4
+    assert second.metadata["fallback_used"] == "acp"
+    assert second.metadata["fallback_reason"] == "acp_session_pinned"
+    prompts = [
+        body for _request, body in transport.requests
+        if body.get("method") == "session/prompt"
+    ]
+    assert len(prompts) == 2
+    assert prompts[0]["params"]["prompt"][0]["text"] == "第一次请求"
+    assert prompts[1]["params"]["prompt"][0]["text"] == "第二次请求"
+
+
+def test_acp_recovery_reconnects_original_task_after_restart() -> None:
+    transport = _FakeAcpHttp(auto_reply=False)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=transport) as control1, \
+                httpx.AsyncClient(transport=transport) as acp1:
+            first = WorkBuddyAcpAdapter(
+                "workbuddy_acp",
+                WorkBuddyAcpSettings(
+                    base_url="https://control.test", timeout=3, poll_interval=0.01,
+                ),
+                auth=FakeAuth(), control_client=control1, acp_client=acp1,
+            )
+            session_id = await first.create_session("run-recover")
+            ref = await first.send_message(session_id, "长任务")
+            await first.aclose()
+            rpc_id = ref.metadata["rpc_id"]
+
+        async with httpx.AsyncClient(transport=transport) as control2, \
+                httpx.AsyncClient(transport=transport) as acp2:
+            restored = WorkBuddyAcpAdapter(
+                "workbuddy_acp",
+                WorkBuddyAcpSettings(
+                    base_url="https://control.test", timeout=3, poll_interval=0.01,
+                ),
+                auth=FakeAuth(), control_client=control2, acp_client=acp2,
+            )
+            try:
+                task = asyncio.create_task(restored.wait_response(ref, timeout=5))
+                await asyncio.sleep(0.2)
+                transport.push({
+                    "jsonrpc": "2.0", "method": "session/update",
+                    "params": {
+                        "sessionId": "t1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "恢复后的长响应"},
+                        },
+                    },
+                })
+                transport.push({
+                    "jsonrpc": "2.0", "id": rpc_id,
+                    "result": {"stopReason": "end_turn", "usage": {"total": 5}},
+                })
+                reply = await task
+                return reply
+            finally:
+                await restored.aclose()
+
+    reply = run(scenario())
+    assert reply.text == "恢复后的长响应"
+    methods = [body.get("method") for _request, body in transport.requests]
+    assert methods.count("initialize") == 2
+    assert methods.count("session/load") == 2
+    assert methods.count("session/prompt") == 1
+
+
+def test_ipc_fallback_setup_failure_keeps_ipc_diagnostics() -> None:
+    from agentorchestrator.adapters.base import AdapterAuthError, AgentAdapter
+
+    class FakeWbipcError(Exception):
+        def __init__(self, code: str, message: str) -> None:
+            super().__init__(f"{code}: {message}")
+            self.code = code
+            self.message = message
+
+    class FakeModule:
+        WbipcError = FakeWbipcError
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.calls += 1
+            raise FakeWbipcError(
+                "E_PAYLOAD_TOO_LARGE",
+                "response exceeds inline limit of 655360 bytes",
+            )
+
+    class FailingFallback(AgentAdapter):
+        kind = "test"
+
+        async def health_check(self):
+            from agentorchestrator.adapters.base import HealthStatus
+            return HealthStatus(True)
+
+        async def create_session(self, run_id, config=None):
+            raise AdapterAuthError("ACP OAuth 未授权")
+
+        async def send_message(self, session_id, text, *, timeout=None):
+            raise AssertionError("不应进入发送阶段")
+
+        async def wait_response(self, ref, *, timeout=None):
+            raise AssertionError("不应进入等待阶段")
+
+        async def cancel(self, session_id):
+            return None
+
+    pipe = FakePipe()
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(max_tokens=2048, retry_max_tokens=[1024, 512, 256]),
+        fallback_adapter=FailingFallback("fallback"),
+    )
+    adapter._module = FakeModule()
+    adapter._pipe = pipe
+
+    async def scenario():
+        session_id = await adapter.create_session("run-fallback-fail")
+        await adapter.chat(session_id, "请给出方案")
+
+    with pytest.raises(AdapterAuthError, match="OAuth") as exc_info:
+        run(scenario())
+    assert pipe.calls == 4
+    assert len(exc_info.value.payload["diagnostics"]) == 4
+    assert all(
+        item["result"] == "payload_too_large"
+        for item in exc_info.value.payload["diagnostics"]
+    )
 
 
 def test_ipc_response_soft_limit_uses_utf8_bytes_and_reasoning() -> None:

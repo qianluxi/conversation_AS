@@ -77,43 +77,61 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         self._last_meta: dict[str, Any] = {}
         self._force_compact = False
         self._fallback_adapter = fallback_adapter
+        self._fallback_adapters: dict[str, AgentAdapter] = {}
         self._fallback_sessions: dict[str, str] = {}
-        self._fallback_refs: dict[str, tuple[AgentAdapter, str, list[dict[str, Any]]]] = {}
+        self._fallback_refs: dict[
+            str, tuple[AgentAdapter, str, list[dict[str, Any]], str]
+        ] = {}
 
-    def _ensure_fallback(self) -> AgentAdapter | None:
+    def _fallback_for_session(self, session_id: str) -> AgentAdapter | None:
         if self._fallback_adapter is not None:
             return self._fallback_adapter
         if self.settings.fallback_acp is None:
             return None
-        from .workbuddy_acp import WorkBuddyAcpAdapter
-        self._fallback_adapter = WorkBuddyAcpAdapter(
-            f"{self.name}_acp", self.settings.fallback_acp,
-        )
-        return self._fallback_adapter
+        adapter = self._fallback_adapters.get(session_id)
+        if adapter is None:
+            from .workbuddy_acp import WorkBuddyAcpAdapter
+            adapter = WorkBuddyAcpAdapter(
+                f"{self.name}_acp_{uuid4().hex[:8]}",
+                self.settings.fallback_acp,
+            )
+            self._fallback_adapters[session_id] = adapter
+        return adapter
 
     async def _send_via_fallback(
         self, session_id: str, text: str, timeout: float | None,
         attempts: list[dict[str, Any]],
     ) -> MessageRef:
-        fallback = self._ensure_fallback()
+        fallback = self._fallback_for_session(session_id)
         if fallback is None:
             raise AdapterError("未配置 ACP 长响应回退通道")
-        acp_session = self._fallback_sessions.get(session_id)
-        if acp_session is None:
-            acp_session = await fallback.create_session(session_id)
-            self._fallback_sessions[session_id] = acp_session
-        ref = await fallback.send_message(acp_session, text, timeout=timeout)
+        try:
+            acp_session = self._fallback_sessions.get(session_id)
+            if acp_session is None:
+                acp_session = await fallback.create_session(session_id)
+                self._fallback_sessions[session_id] = acp_session
+            ref = await fallback.send_message(acp_session, text, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, AdapterError):
+                self._attach_diagnostics(exc, attempts)
+            raise
+        reason = (
+            "workbuddy_ipc_payload_too_large" if attempts else "acp_session_pinned"
+        )
         metadata = {
             **ref.metadata,
             "fallback": "acp",
             "fallback_session_id": acp_session,
-            "fallback_reason": "workbuddy_ipc_payload_too_large",
+            "fallback_reason": reason,
             "ipc_attempts": len(attempts),
+            "ipc_session_id": session_id,
         }
-        self._fallback_refs[ref.message_id] = (fallback, acp_session, attempts)
+        self._fallback_refs[ref.message_id] = (
+            fallback, acp_session, attempts, session_id,
+        )
         log.warning(
-            "WorkBuddy IPC 重试耗尽，切换到 ACP 长响应通道：session=%s acp_session=%s",
-            session_id, acp_session,
+            "WorkBuddy 会话使用 ACP 长响应通道：session=%s acp_session=%s reason=%s",
+            session_id, acp_session, reason,
         )
         return MessageRef(
             session_id=acp_session, message_id=ref.message_id, metadata=metadata,
@@ -529,6 +547,10 @@ class WorkBuddyIpcAdapter(AgentAdapter):
     async def send_message(self, session_id: str, text: str, *,
                            timeout: float | None = None) -> MessageRef:
         async with self._send_lock:
+            if session_id in self._fallback_sessions:
+                return await self._send_via_fallback(
+                    session_id, text, timeout, [],
+                )
             history = self._history.setdefault(session_id, [])
             self._fit_history(history)
             base_messages = [*history, {"role": "user", "content": text}]
@@ -542,6 +564,21 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             fit_info: dict[str, Any] = {}
             used_budget = budgets[0]
             used_effort = self.settings.reasoning_effort
+            reserved_instruction_bytes = 0
+            for index, budget in enumerate(budgets):
+                if index == 0 and not compacted:
+                    continue
+                reserve_level = 1 if index == 0 else min(3, max(1, index))
+                reserved_instruction_bytes = max(
+                    reserved_instruction_bytes,
+                    len(self._compact_instruction(reserve_level, budget).encode("utf-8")),
+                )
+            reserved_input_bytes = max(
+                1, int(self.settings.max_input_bytes) - reserved_instruction_bytes,
+            )
+            reserved_task_bytes = max(
+                1, int(self.settings.max_task_bytes) - reserved_instruction_bytes,
+            )
             for attempt_index, budget in enumerate(budgets, start=1):
                 if attempt_index == 1:
                     if compacted:
@@ -561,11 +598,10 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                     instruction = self._compact_instruction(level, budget)
                     compacted = True
                 instruction_bytes = len(instruction.encode("utf-8"))
-                input_limit = max(1, int(self.settings.max_input_bytes) - instruction_bytes)
-                task_limit = max(1, int(self.settings.max_task_bytes) - instruction_bytes)
                 fitted, fit_info = self._fit_messages_bytes(
                     body_messages,
-                    max_input_bytes=input_limit, max_task_bytes=task_limit,
+                    max_input_bytes=reserved_input_bytes,
+                    max_task_bytes=reserved_task_bytes,
                 )
                 if fit_info.get("task_truncated"):
                     truncation_payload = {
@@ -573,13 +609,15 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                         "original_task_bytes": fit_info["original_task_bytes"],
                         "sent_task_bytes": fit_info["sent_task_bytes"],
                         "max_task_bytes": int(self.settings.max_task_bytes),
+                        "reserved_instruction_bytes": reserved_instruction_bytes,
                         "instruction_bytes": instruction_bytes,
                     }
                     if self.settings.reject_task_truncation:
                         error = AdapterError(
                             "WorkBuddy 当前任务文本 "
                             f"{fit_info['original_task_bytes']} bytes 超过可用上限 "
-                            f"{task_limit} bytes（已为输出限制预留 {instruction_bytes} bytes），"
+                            f"{reserved_task_bytes} bytes（已为输出限制预留 "
+                            f"{reserved_instruction_bytes} bytes），"
                             "拒绝静默截断；请拆分任务、提高 max_task_bytes，"
                             "或设置 reject_task_truncation=false。"
                         )
@@ -656,7 +694,7 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                         diagnostic["input_bytes"], diagnostic["error"],
                     )
                     if attempt_index >= len(budgets):
-                        if self._ensure_fallback() is not None:
+                        if self._fallback_for_session(session_id) is not None:
                             return await self._send_via_fallback(
                                 session_id, text, timeout, attempts,
                             )
@@ -702,13 +740,21 @@ class WorkBuddyIpcAdapter(AgentAdapter):
 
     async def wait_response(self, ref: MessageRef, *, timeout: float | None = None) -> AgentReply:
         if ref.metadata.get("fallback") == "acp":
-            entry = self._fallback_refs.pop(ref.message_id, None)
-            fallback = self._ensure_fallback()
+            entry = self._fallback_refs.get(ref.message_id)
+            ipc_session = ""
             if entry is not None:
-                fallback, acp_session, attempts = entry
+                fallback, acp_session, attempts, ipc_session = entry
             else:
-                acp_session = str(ref.metadata.get("fallback_session_id") or ref.session_id)
+                ipc_session = str(
+                    ref.metadata.get("ipc_session_id")
+                    or ref.metadata.get("fallback_session_id")
+                    or ref.session_id
+                )
+                acp_session = str(
+                    ref.metadata.get("fallback_session_id") or ref.session_id
+                )
                 attempts = []
+                fallback = self._fallback_for_session(ipc_session)
             if fallback is None:
                 raise AdapterError("ACP 长响应回退适配器不可用")
             try:
@@ -717,11 +763,19 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 if isinstance(exc, AdapterError):
                     self._attach_diagnostics(exc, attempts)
                 raise
+            if entry is not None:
+                self._fallback_refs.pop(ref.message_id, None)
+            if ipc_session:
+                self._fallback_sessions.setdefault(ipc_session, acp_session)
+            reason = (
+                str(ref.metadata.get("fallback_reason") or "")
+                or ("workbuddy_ipc_payload_too_large" if attempts else "acp_session_pinned")
+            )
             reply.metadata = {
                 **(reply.metadata or {}),
                 "fallback_used": "acp",
                 "fallback_session_id": acp_session,
-                "fallback_reason": "workbuddy_ipc_payload_too_large",
+                "fallback_reason": reason,
                 "ipc_diagnostics": attempts,
             }
             return reply
@@ -732,45 +786,74 @@ class WorkBuddyIpcAdapter(AgentAdapter):
 
     async def recover_reply(self, session_id: str, ref: MessageRef) -> AgentReply | None:
         if ref.metadata.get("fallback") == "acp":
-            fallback = self._ensure_fallback()
-            if fallback is not None:
-                return await fallback.recover_reply(
-                    str(ref.metadata.get("fallback_session_id") or ref.session_id), ref,
-                )
+            ipc_session = str(ref.metadata.get("ipc_session_id") or session_id)
+            fallback = self._fallback_for_session(ipc_session)
+            if fallback is None:
+                return None
+            acp_session = str(
+                ref.metadata.get("fallback_session_id") or ref.session_id
+            )
+            try:
+                reply = await fallback.recover_reply(acp_session, ref)
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, AdapterError):
+                    self._attach_diagnostics(exc, [])
+                raise
+            if reply is not None:
+                self._fallback_sessions.setdefault(ipc_session, acp_session)
+                reply.metadata = {
+                    **(reply.metadata or {}),
+                    "fallback_used": "acp",
+                    "fallback_session_id": acp_session,
+                    "fallback_reason": "workbuddy_ipc_payload_too_large",
+                }
+            return reply
         # chat 接口是无状态调用，无法在重启后关联；保持 UNKNOWN。
         return None
 
-    def _fallback_session_for(self, session_id: str) -> str | None:
-        return self._fallback_sessions.get(session_id)
+    def _fallback_transport(
+        self, session_id: str,
+    ) -> tuple[str | None, AgentAdapter | None]:
+        acp_session = self._fallback_sessions.get(session_id)
+        fallback = (
+            self._fallback_adapter
+            or self._fallback_adapters.get(session_id)
+        )
+        return acp_session, fallback
 
     async def cancel_wait(self, session_id: str) -> None:
-        acp_session = self._fallback_session_for(session_id)
-        fallback = self._ensure_fallback()
+        acp_session, fallback = self._fallback_transport(session_id)
         if acp_session and fallback is not None:
             await fallback.cancel_wait(acp_session)
             return
         log.warning("WorkBuddy IPC chat 为同步调用，无法中止正在进行的请求。")
 
     async def remote_abort(self, session_id: str) -> None:
-        acp_session = self._fallback_session_for(session_id)
-        fallback = self._ensure_fallback()
+        acp_session, fallback = self._fallback_transport(session_id)
         if acp_session and fallback is not None:
             await fallback.remote_abort(acp_session)
             return
         raise AdapterError("WorkBuddy IPC chat 接口不提供远端取消。")
 
     async def cancel(self, session_id: str) -> None:
-        acp_session = self._fallback_session_for(session_id)
-        fallback = self._ensure_fallback()
+        acp_session, fallback = self._fallback_transport(session_id)
         if acp_session and fallback is not None:
             await fallback.cancel(acp_session)
             return
         await self.cancel_wait(session_id)
 
     async def aclose(self) -> None:
-        fallback = self._fallback_adapter
-        self._fallback_adapter = None
-        if fallback is not None:
+        fallbacks: list[AgentAdapter] = []
+        if self._fallback_adapter is not None:
+            fallbacks.append(self._fallback_adapter)
+            self._fallback_adapter = None
+        fallbacks.extend(self._fallback_adapters.values())
+        self._fallback_adapters.clear()
+        seen: set[int] = set()
+        for fallback in fallbacks:
+            if id(fallback) in seen:
+                continue
+            seen.add(id(fallback))
             try:
                 await fallback.aclose()
             except Exception:  # noqa: BLE001

@@ -200,6 +200,44 @@ def test_wait_unknown_continues_without_resending(store: Store) -> None:
     assert reply is not None and reply.content == "继续等待收到的回复"
 
 
+def test_unknown_keeps_ref_metadata_and_error_payload(store: Store) -> None:
+    class RefTimeoutAdapter(MockAdapter):
+        async def send_message(self, session_id, text, *, timeout=None):
+            return MessageRef(
+                session_id=session_id, message_id="acp-msg-1",
+                metadata={
+                    "rpc_id": 7, "task_id": "task-1",
+                    "acp_session_id": "acp-session-1",
+                },
+            )
+
+        async def wait_response(self, ref, *, timeout=None):
+            exc = AdapterTimeout("ACP 等待超时")
+            setattr(exc, "payload", {
+                "diagnostics": [{"attempt": 1, "result": "payload_too_large"}],
+            })
+            raise exc
+
+    adapter = RefTimeoutAdapter("workbuddy", MockSettings(role="worker"))
+    conversation = Conversation(store, {"workbuddy": adapter}, goal="UNKNOWN 恢复")
+
+    async def scenario() -> None:
+        try:
+            await conversation.ask("workbuddy", "请继续", timeout=1)
+        except AdapterTimeout:
+            pass
+        await conversation.close()
+
+    run(scenario())
+    messages = store.list_messages(conversation.run_id)
+    outgoing = next(m for m in messages if m.from_agent == "orchestrator")
+    assert outgoing.status is MessageStatus.UNKNOWN
+    assert outgoing.metadata["ref"]["rpc_id"] == 7
+    assert outgoing.metadata["ref"]["task_id"] == "task-1"
+    assert outgoing.metadata["ref"]["acp_session_id"] == "acp-session-1"
+    assert outgoing.metadata["error_payload"]["diagnostics"][0]["attempt"] == 1
+
+
 def test_workflow_injects_inherited_deliverable(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["方案"])
