@@ -104,13 +104,18 @@ reasoning_effort: low
 response_soft_limit_bytes: 262144
 max_input_bytes: 65536
 max_task_bytes: 32768
+reject_task_truncation: true
 ```
 
 - 首次请求使用 `max_tokens`；每次 `E_PAYLOAD_TOO_LARGE` 后依次降低输出预算并
   加强压缩提示，最多 4 次尝试；
 - 响应软限制按 UTF-8 字节计算，同时统计正文与 `reasoning_content`；
 - 当前任务文本限制 `max_task_bytes`，历史 + 当前任务总输入限制
-  `max_input_bytes`，超出时保留首尾并截断/丢弃最旧历史；
+  `max_input_bytes`；压缩重试追加的输出约束也计入最终预算；默认
+  `reject_task_truncation=true` 拒绝静默截断，设为 `false` 时截断并记录
+  `task_truncated/original_task_bytes/sent_task_bytes`；
+- 混合异常（例如先超限后超时）会保留所有前置尝试诊断，同时不改变原异常分类
+  （FAILED/UNKNOWN）；
 - 每次尝试的 agent、session、attempt、预算、输入/响应字节与结果会写入日志，并
   保存到回复消息的 `metadata.adapter.workbuddy_diagnostics`；失败消息的
   `metadata.error_payload.diagnostics` 也会持久化，并在 UI「消息」页
@@ -121,8 +126,22 @@ max_task_bytes: 32768
 JSON-RPC 2.0，逐块接收 `agent_message_chunk`），不经过 `http.fetch` 的 640KB
 inline 限制。它需要企业/云端任务 OAuth 权限（`user.task.readable` /
 `user.task.invokable`）；没有 ACP 权限时只能使用本 IPC 适配器的有界保护。
-WorkBuddy 桌面端后续若提供分块/流式 pipe 或大响应外部存储，可替换
-`http.fetch` 路径。
+可以在 IPC 配置中声明自动回退：
+
+```yaml
+workbuddy:
+  type: workbuddy_ipc
+  # ...
+  fallback_acp:
+    type: workbuddy_acp
+    client_id: ${WORKBUDDY_CLIENT_ID}
+    client_secret: ${WORKBUDDY_CLIENT_SECRET}
+    token_file: data/workbuddy_token.json
+```
+
+IPC 四次重试全部超限后自动切换到 ACP 并返回 `fallback_used=acp`，消息诊断中保留
+全部 IPC 尝试记录。WorkBuddy 桌面端后续若提供分块/流式 pipe 或大响应外部存储，
+可替换 `http.fetch` 路径。
 
 ## 已知限制
 

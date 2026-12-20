@@ -887,8 +887,24 @@ function renderMessageDiagnostics(message) {
   const errorPayload = meta.error_payload || {};
   const diagnostics = Array.isArray(adapter.workbuddy_diagnostics)
     ? adapter.workbuddy_diagnostics
-    : (Array.isArray(errorPayload.diagnostics) ? errorPayload.diagnostics : []);
-  if (!diagnostics.length) return "";
+    : (Array.isArray(adapter.ipc_diagnostics)
+      ? adapter.ipc_diagnostics
+      : (Array.isArray(errorPayload.diagnostics) ? errorPayload.diagnostics : []));
+  const truncated = Boolean(
+    adapter.task_truncated || errorPayload.task_truncated
+    || diagnostics.some(item => item.task_truncated)
+  );
+  const fallbackUsed = adapter.fallback_used === "acp";
+  if (!diagnostics.length && !truncated && !fallbackUsed) return "";
+  const originalBytes = adapter.original_task_bytes ?? errorPayload.original_task_bytes
+    ?? (diagnostics.length ? diagnostics[diagnostics.length - 1].original_task_bytes : "") ?? "";
+  const sentBytes = adapter.sent_task_bytes ?? errorPayload.sent_task_bytes
+    ?? (diagnostics.length ? diagnostics[diagnostics.length - 1].sent_task_bytes : "") ?? "";
+  const warning = truncated ? `<div class="error" style="padding:8px 12px 0">
+    任务已截断：原始 ${esc(originalBytes)} bytes，实际发送 ${esc(sentBytes)} bytes。
+  </div>` : "";
+  const fallbackNote = fallbackUsed
+    ? `<div class="muted" style="padding:8px 12px 0">IPC 超限重试耗尽后已切换 ACP 长响应通道。</div>` : "";
   const rows = diagnostics.map(item => `<tr>
     <td>${esc(item.attempt ?? "")}</td>
     <td>${esc(item.max_tokens ?? "")}</td>
@@ -900,6 +916,7 @@ function renderMessageDiagnostics(message) {
   </tr>`).join("");
   return `<details style="padding:8px 12px 0">
     <summary>适配器诊断（${diagnostics.length} 次尝试）</summary>
+    ${warning}${fallbackNote}
     <table><thead><tr>
       <th>attempt</th><th>max_tokens</th><th>effort</th>
       <th>input_bytes</th><th>response_bytes</th><th>result</th><th>error</th>

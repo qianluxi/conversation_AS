@@ -285,7 +285,7 @@ def test_ipc_caps_current_task_and_history_input_bytes() -> None:
         "workbuddy",
         WorkBuddyIpcSettings(
             max_input_bytes=1024, max_task_bytes=512, max_tokens=256,
-            retry_max_tokens=[],
+            retry_max_tokens=[], reject_task_truncation=False,
         ),
     )
     adapter._invoke = fake_invoke  # type: ignore[method-assign]
@@ -307,6 +307,209 @@ def test_ipc_caps_current_task_and_history_input_bytes() -> None:
     assert total_bytes <= 1024
     assert "内容过长，已截断" in messages[-1]["content"]
     assert messages[-1]["content"].startswith("当前任务描述")
+    assert reply.metadata["task_truncated"] is True
+    assert reply.metadata["original_task_bytes"] > reply.metadata["sent_task_bytes"]
+
+
+def test_ipc_rejects_task_truncation_by_default() -> None:
+    from agentorchestrator.adapters.base import AdapterError
+
+    calls: list[dict] = []
+
+    async def fake_invoke(request, timeout):
+        calls.append(request)
+        return {"status": 200, "body_b64": ""}
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_input_bytes=1024, max_task_bytes=512, max_tokens=256,
+            retry_max_tokens=[],
+        ),
+    )
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+
+    async def scenario():
+        ref = await adapter.send_message("run-reject", "关键任务约束" * 300)
+        return await adapter.wait_response(ref)
+
+    with pytest.raises(AdapterError, match="拒绝静默截断") as exc_info:
+        run(scenario())
+    assert calls == []
+    assert exc_info.value.payload["task_truncated"] is True
+    assert exc_info.value.payload["original_task_bytes"] > 512
+
+
+def test_ipc_compacted_instruction_respects_input_budget() -> None:
+    import base64
+    import json
+
+    from agentorchestrator.adapters.base import AdapterRemoteError
+
+    captured: list[list[dict]] = []
+
+    def sse(text: str) -> str:
+        raw = (
+            'data: {"choices":[{"delta":{"content":"' + text + '"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    async def fake_invoke(request, timeout):
+        body = json.loads(base64.b64decode(request["body_b64"]).decode("utf-8"))
+        captured.append(body["messages"])
+        if len(captured) == 1:
+            raise AdapterRemoteError(
+                "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）：inline limit 655360"
+            )
+        return {"status": 200, "body_b64": sse("OK")}
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_input_bytes=1024, max_task_bytes=512,
+            reject_task_truncation=False,
+        ),
+    )
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+
+    async def scenario():
+        ref = await adapter.send_message("run-compact-bytes", "任务" * 80)
+        return await adapter.wait_response(ref)
+
+    reply = run(scenario())
+    assert reply.text == "OK"
+    assert len(captured) == 2
+    compacted = captured[1]
+    total_bytes = sum(len(item["content"].encode("utf-8")) for item in compacted)
+    last_bytes = len(compacted[-1]["content"].encode("utf-8"))
+    assert total_bytes <= 1024
+    assert last_bytes <= 512
+    assert "输出限制" in compacted[-1]["content"]
+    assert compacted[-1]["content"].endswith("大段清单。")
+
+
+def test_ipc_preserves_prior_diagnostics_on_mixed_terminal_error() -> None:
+    import base64
+    import json
+
+    from agentorchestrator.adapters.base import AdapterRemoteError, AdapterTimeout
+
+    calls = 0
+
+    async def fake_invoke(request, timeout):
+        nonlocal calls
+        calls += 1
+        json.loads(base64.b64decode(request["body_b64"]).decode("utf-8"))
+        if calls <= 2:
+            raise AdapterRemoteError(
+                "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）：inline limit 655360"
+            )
+        raise AdapterTimeout("等待超时")
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(max_tokens=2048, retry_max_tokens=[1024, 512, 256]),
+    )
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+
+    async def scenario():
+        ref = await adapter.send_message("run-mixed", "请给出方案")
+        return await adapter.wait_response(ref)
+
+    with pytest.raises(AdapterTimeout) as exc_info:
+        run(scenario())
+    assert calls == 3
+    diagnostics = exc_info.value.payload["diagnostics"]
+    assert len(diagnostics) == 3
+    assert [item["result"] for item in diagnostics] == [
+        "payload_too_large", "payload_too_large", "error",
+    ]
+
+
+def test_ipc_falls_back_to_acp_after_all_payload_retries() -> None:
+    import base64
+    import json
+
+    from agentorchestrator.adapters.base import AgentAdapter, AgentReply, MessageRef
+
+    class FakeFallback(AgentAdapter):
+        kind = "test"
+
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.sent: list[str] = []
+
+        async def health_check(self):
+            from agentorchestrator.adapters.base import HealthStatus
+            return HealthStatus(True)
+
+        async def create_session(self, run_id, config=None):
+            return f"acp-session-{run_id}"
+
+        async def send_message(self, session_id, text, *, timeout=None):
+            self.sent.append(text)
+            return MessageRef(
+                session_id=session_id, message_id="acp-msg-1",
+                metadata={"rpc_id": 1, "fallback": "acp"},
+            )
+
+        async def wait_response(self, ref, *, timeout=None):
+            return AgentReply(
+                session_id=ref.session_id, text="ACP 长响应结果",
+                provider_message_id=ref.message_id,
+            )
+
+        async def cancel(self, session_id):
+            return None
+
+    class FakeWbipcError(Exception):
+        def __init__(self, code: str, message: str) -> None:
+            super().__init__(f"{code}: {message}")
+            self.code = code
+            self.message = message
+
+    class FakeModule:
+        WbipcError = FakeWbipcError
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.calls.append(request)
+            raise FakeWbipcError(
+                "E_PAYLOAD_TOO_LARGE",
+                "response exceeds inline limit of 655360 bytes",
+            )
+
+    fallback = FakeFallback("workbuddy_acp")
+    pipe = FakePipe()
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(max_tokens=2048, retry_max_tokens=[1024, 512, 256]),
+        fallback_adapter=fallback,
+    )
+    adapter._module = FakeModule()
+    adapter._pipe = pipe
+
+    async def scenario():
+        session_id = await adapter.create_session("run-fallback")
+        reply = await adapter.chat(session_id, "请生成较长分析")
+        await adapter.aclose()
+        return reply
+
+    reply = run(scenario())
+    assert reply.text == "ACP 长响应结果"
+    assert len(pipe.calls) == 4
+    assert fallback.sent == ["请生成较长分析"]
+    assert reply.metadata["fallback_used"] == "acp"
+    assert len(reply.metadata["ipc_diagnostics"]) == 4
+    budgets = [
+        json.loads(base64.b64decode(call["body_b64"]))["max_tokens"]
+        for call in pipe.calls
+    ]
+    assert budgets == [2048, 1024, 512, 256]
 
 
 def test_ipc_response_soft_limit_uses_utf8_bytes_and_reasoning() -> None:

@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.29.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.30.0 |
 
 ## OpenCode
 
@@ -155,6 +155,10 @@
   链路测试；消息页展示「适配器诊断」；新增输入字节预算 `max_task_bytes=32768` /
   `max_input_bytes=65536`；文档明确当前 IPC 宿主无流式接口，长响应可切换已有
   `workbuddy_acp` 适配器。
+- 0.30.0：输入字节预算在压缩指令追加后统一结算并预留指令空间；默认拒绝静默
+  任务截断（可配置/可告警）；混合异常保留全部前置诊断且不改变异常分类；UI 展示
+  截断告警与 ACP 回退提示；新增可选 `fallback_acp`，IPC 全部重试耗尽后自动切换
+  ACP 长响应通道，并补充对应测试与 UI 诊断集成测试。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

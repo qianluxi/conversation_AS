@@ -14,6 +14,7 @@ from agentorchestrator.adapters.base import (
 )
 from agentorchestrator.adapters.opencode import OpenCodeAdapter
 from agentorchestrator.adapters import build_adapters
+from agentorchestrator.adapters.workbuddy_ipc import WorkBuddyIpcAdapter
 from agentorchestrator.api.server import create_app
 from agentorchestrator.cli import _cmd_resume
 from agentorchestrator.config import (
@@ -21,6 +22,7 @@ from agentorchestrator.config import (
     MockSettings,
     OpencodeSettings,
     StorageSettings,
+    WorkBuddyIpcSettings,
 )
 from agentorchestrator.messaging.schema import (
     Message,
@@ -81,6 +83,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "讨论未收敛，执行已阻断" in page.text
             assert "仍有未确认消息" in page.text
             assert "适配器诊断" in page.text
+            assert "任务已截断" in page.text
             assert "自治级别" in page.text
             assert "Agent 提问策略" in page.text
             assert "必须产生代码改动" in page.text
@@ -663,6 +666,94 @@ def test_cli_resume_reconstructs_dynamic_discussant(
         workflow = store.get_run(parent.run_id).metadata["workflow"]
         assert workflow["discussion"]["pending_reply_status"] == "completed"
         assert "CLI 恢复的质疑" in workflow["discussion"]["pending_reply_text"]
+    finally:
+        store.close()
+
+
+def test_failed_workbuddy_message_exposes_four_attempt_diagnostics(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    class FakeWbipcError(Exception):
+        def __init__(self, code: str, message: str) -> None:
+            super().__init__(f"{code}: {message}")
+            self.code = code
+            self.message = message
+
+    class FakeModule:
+        WbipcError = FakeWbipcError
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.calls += 1
+            raise FakeWbipcError(
+                "E_PAYLOAD_TOO_LARGE",
+                "response exceeds inline limit of 655360 bytes",
+            )
+
+    config = AppConfig(
+        agents={
+            "workbuddy": WorkBuddyIpcSettings(),
+            "worker": MockSettings(role="worker"),
+        },
+        storage=StorageSettings(path=str(tmp_path / "wb-diag.db")),
+    )
+    store = Store(config.storage.path)
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_tokens=2048, retry_max_tokens=[1024, 512, 256],
+        ),
+    )
+    pipe = FakePipe()
+    adapter._module = FakeModule()
+    adapter._pipe = pipe
+    worker = _QuickAdapter("worker", "执行完成")
+    monkeypatch.setattr(
+        "agentorchestrator.api.server.build_adapters",
+        lambda _cfg: {"workbuddy": adapter, "worker": worker},
+    )
+    app = create_app(config, store)
+    try:
+        with TestClient(app) as client:
+            page = client.get("/").text
+            assert "适配器诊断" in page
+            assert "workbuddy_diagnostics" in page
+            assert "error_payload" in page
+
+            response = client.post("/api/runs", json={
+                "goal": "触发四次超限", "planner": "workbuddy",
+                "worker": "worker", "max_rounds": 1,
+            })
+            assert response.status_code == 200
+            run_id = response.json()["run_id"]
+            data = {}
+            for _ in range(200):
+                data = client.get(f"/api/runs/{run_id}").json()
+                if not data["active"]:
+                    break
+                time.sleep(0.05)
+
+            assert data["run"]["status"] == "failed"
+            assert pipe.calls == 4
+            failed = [
+                message for message in data["messages"]
+                if message["to_agent"] == "workbuddy"
+                and message["status"] == "failed"
+            ]
+            assert len(failed) == 1
+            diagnostics = failed[0]["metadata"]["error_payload"]["diagnostics"]
+            assert len(diagnostics) == 4
+            assert [item["max_tokens"] for item in diagnostics] == [
+                2048, 1024, 512, 256,
+            ]
+            assert [item["attempt"] for item in diagnostics] == [1, 2, 3, 4]
+            assert all(
+                item["result"] == "payload_too_large" for item in diagnostics
+            )
+            assert all(item["error"] for item in diagnostics)
     finally:
         store.close()
 

@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.29.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.30.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -436,7 +436,11 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
   `metadata.error_payload.diagnostics` 也会持久化，并可在 UI「消息」页展开
   「适配器诊断」查看逐次尝试；
 - 输入字节预算：当前任务消息限制 `max_task_bytes=32768`，历史 + 当前任务总量限制
-  `max_input_bytes=65536`，超出时保留首尾并截断/丢弃最旧历史；
+  `max_input_bytes=65536`；压缩指令的输出限制文本也计入最终字节预算，不会被截断；
+  默认 `reject_task_truncation=true`，当前任务超限时明确拒绝发送而不是静默截断；
+  设为 `false` 时保留首尾截断并在消息诊断中显示 `task_truncated` 告警；
+- 全部 IPC 重试耗尽后，如配置了 `fallback_acp`（`workbuddy_acp`），自动切换到
+  ACP SSE 长响应通道；ACP 失败时保留前序 IPC 诊断且不改变原异常分类；
 - 响应软限制使用 UTF-8 字节数，同时统计 `content` 与 `reasoning`；默认
   `response_soft_limit_bytes=262144`，远低于 640KB 硬限制；
 - 所有 Planner/Reviewer/讨论调用都在适配器层统一获得上述保护，不再只覆盖契约生成；

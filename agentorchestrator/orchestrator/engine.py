@@ -272,9 +272,17 @@ class Conversation:
 
     def _mark_unknown(self, outgoing: Message, step: Step | None,
                       exc: Exception, *, phase: str) -> None:
-        self.store.update_message(
-            outgoing.message_id, status=MessageStatus.UNKNOWN, error=str(exc),
-        )
+        fields: dict[str, Any] = {
+            "status": MessageStatus.UNKNOWN,
+            "error": str(exc),
+        }
+        error_payload = getattr(exc, "payload", None)
+        if error_payload is not None:
+            fields["metadata"] = {
+                **(outgoing.metadata or {}),
+                "error_payload": error_payload,
+            }
+        self.store.update_message(outgoing.message_id, **fields)
         if step is not None:
             self.store.finish_step(step.step_id, StepState.FAILED, error=str(exc))
             self.event("step_failed", step_id=step.step_id,

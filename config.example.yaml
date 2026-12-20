@@ -17,6 +17,8 @@ agents:
     max_history_chars: 120000
     max_input_bytes: 65536
     max_task_bytes: 32768
+    # 当前任务超限默认拒绝发送，避免静默截断关键需求；设为 false 可截断并在消息中告警。
+    reject_task_truncation: true
     response_soft_limit_bytes: 262144
     compact_reply_chars: 6000
     # 输出预算：单次响应硬上限 655360 bytes，SSE 分片会放大字节数；
@@ -26,6 +28,14 @@ agents:
     reasoning_effort: low
     # 一般可自动发现；如提示找不到，手动指向：
     # library_path: D:/Program Files/WorkBuddy/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library
+    # 可选：IPC 全部重试仍超限时，切换到 ACP 长响应通道（需要 OAuth 权限）。
+    # fallback_acp:
+    #   type: workbuddy_acp
+    #   client_id: ${WORKBUDDY_CLIENT_ID}
+    #   client_secret: ${WORKBUDDY_CLIENT_SECRET}
+    #   redirect_uri: ${WORKBUDDY_REDIRECT_URI}
+    #   scope: "user.task.readable user.task.invokable"
+    #   token_file: data/workbuddy_token.json
 
   # 官方 OAuth 本地助理（个人开发者通常无法申请到 localassistant scope，保留备用）
   # workbuddy_openapi:
