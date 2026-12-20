@@ -1,3 +1,3 @@
 """WorkBuddy + OpenCode 双智能体编排器。"""
 
-__version__ = "0.31.1"
+__version__ = "0.33.1"

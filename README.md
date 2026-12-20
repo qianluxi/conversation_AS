@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.31.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.33.1`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -454,6 +454,12 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
 - 所有 Planner/Reviewer/讨论调用都在适配器层统一获得上述保护，不再只覆盖契约生成；
 - 讨论契约仍然超限时，使用讨论摘要生成降级的 ImplementationContract/AnalysisBrief，
   继续执行；
+- 解析 SSE 的 `finish_reason` 与 `completion_tokens`：发现 `length`/达到预算的
+  截断回复时不再当作成功交给 Planner/Reviewer；配置了 `fallback_acp` 时自动切换
+  ACP 长响应通道；未配置 ACP 时默认启用**分片续写**：以
+  `continuation_max_tokens=1024` 从断点续写，默认最多
+  `max_truncation_continuations=8` 段（可配置到 10）并拼接完整回复；全部片段
+  仍截断则明确失败；可用 `continue_on_truncation=false` 关闭续写并要求显式失败；
 - 所有重试仍失败时明确报错（包含尝试次数、预算序列、最后错误与诊断），不静默丢失；
 - 交付物 md 超过 120,000 字符时拆分到同目录的 `<run_id>.parts/part-NN.md`，主文件保留
   头部和分片链接。

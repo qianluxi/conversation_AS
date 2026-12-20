@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.31.1 |
+| 协调器 | conversation_AS 0.6.x ~ 0.33.1 |
 
 ## OpenCode
 
@@ -166,6 +166,16 @@
   新增真实 ACP 回退、多消息固定通道与重启恢复测试。
 - 0.31.1：首次从 IPC 切换到 ACP 时，将已有 IPC 历史对话作为上下文合并进首条 ACP
   请求；后续消息固定在 ACP 会话中发送，不重复注入历史。
+- 0.32.0：检测 WorkBuddy IPC 截断回复（`finish_reason=length` 或
+  `completion_tokens` 达到 `max_tokens`）；截断时不作为成功结果继续讨论，配置
+  `fallback_acp` 时自动切换 ACP，否则明确报截断错误；修复 `discussion_not_converged`
+  由 Planner 输出被 1024 tokens 预算截断引起的空转。
+- 0.33.0：无 ACP 权限时的 IPC 长回复方案：截断后自动“从断点续写”多段
+  （`continue_on_truncation=true`，每段默认 1024 tokens，最多 4 段）并拼接成
+  完整回复；续写片段仍超限时降低预算重试，全部片段仍截断则明确失败；续写过程
+  记录在诊断中。
+- 0.33.1：将默认最大续写段数提高到 8（可配置到 10），修复较长 Planner 方案在
+  第 4 段续写后仍未完成导致的 `WorkBuddy 回复多段续写后仍被截断` 失败。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

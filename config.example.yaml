@@ -25,6 +25,11 @@ agents:
     # 首次 2048 tokens，超限后按 retry_max_tokens 逐级收紧（最多 4 次尝试）。
     max_tokens: 2048
     retry_max_tokens: [1024, 512, 256]
+    # 回复被 max_tokens 截断且未配置 ACP 时，用“从断点续写”拼接多个片段；
+    # 每段 1024 tokens，默认最多续写 8 段（较大方案建议 8–10）。
+    continue_on_truncation: true
+    max_truncation_continuations: 8
+    continuation_max_tokens: 1024
     reasoning_effort: low
     # 一般可自动发现；如提示找不到，手动指向：
     # library_path: D:/Program Files/WorkBuddy/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library

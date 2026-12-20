@@ -242,6 +242,9 @@ class WorkBuddyIpcSettings(BaseModel):
     retry_max_tokens: list[int] = Field(
         default_factory=lambda: [1024, 512, 256],
     )
+    continue_on_truncation: bool = True
+    max_truncation_continuations: int = Field(default=8, ge=0, le=10)
+    continuation_max_tokens: int = Field(default=1024, ge=64, le=2048)
     reasoning_effort: Literal["low", "medium", "high"] | None = "low"
     library_path: str | None = None
     fallback_acp: WorkBuddyAcpSettings | None = None

@@ -101,7 +101,7 @@ class WorkBuddyIpcAdapter(AgentAdapter):
 
     async def _send_via_fallback(
         self, session_id: str, text: str, timeout: float | None,
-        attempts: list[dict[str, Any]],
+        attempts: list[dict[str, Any]], *, reason: str | None = None,
     ) -> MessageRef:
         fallback = self._fallback_for_session(session_id)
         if fallback is None:
@@ -136,7 +136,7 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             raise
         if first_switch:
             self._fallback_context_synced.add(session_id)
-        reason = (
+        reason = reason or (
             "workbuddy_ipc_payload_too_large" if attempts else "acp_session_pinned"
         )
         metadata = {
@@ -453,10 +453,13 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         return [value for value in sorted(values, reverse=True) if value < initial]
 
     @staticmethod
-    def parse_sse(text: str) -> tuple[str, str, dict[str, Any] | None]:
+    def _parse_sse_details(
+        text: str,
+    ) -> tuple[str, str, dict[str, Any] | None, str | None]:
         content: list[str] = []
         reasoning: list[str] = []
         usage: dict[str, Any] | None = None
+        finish_reason: str | None = None
         for line in text.splitlines():
             line = line.strip()
             if not line.startswith("data:"):
@@ -471,12 +474,21 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             if isinstance(obj.get("usage"), dict):
                 usage = obj["usage"]
             for choice in obj.get("choices") or []:
+                if choice.get("finish_reason"):
+                    finish_reason = str(choice["finish_reason"])
                 delta = choice.get("delta") or {}
                 if delta.get("content"):
                     content.append(str(delta["content"]))
                 if delta.get("reasoning_content"):
                     reasoning.append(str(delta["reasoning_content"]))
-        return "".join(content), "".join(reasoning), usage
+        return "".join(content), "".join(reasoning), usage, finish_reason
+
+    @staticmethod
+    def parse_sse(text: str) -> tuple[str, str, dict[str, Any] | None]:
+        content, reasoning, usage, _finish_reason = (
+            WorkBuddyIpcAdapter._parse_sse_details(text)
+        )
+        return content, reasoning, usage
 
     async def _chat(self, messages: list[dict[str, str]],
                     timeout: float | None, *,
@@ -530,10 +542,17 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 f"WorkBuddy chat 接口返回 {status}: {text[:500]}", status_code=status,
             )
 
-        content, reasoning, usage = self.parse_sse(text)
+        content, reasoning, usage, finish_reason = self._parse_sse_details(text)
         response_bytes = len(text.encode("utf-8"))
         content_bytes = len(content.encode("utf-8"))
         reasoning_bytes = len(reasoning.encode("utf-8"))
+        completion_tokens = (
+            usage.get("completion_tokens") if isinstance(usage, dict) else None
+        )
+        truncated = finish_reason in ("length", "max_tokens")
+        if (finish_reason is None and isinstance(completion_tokens, (int, float))
+                and completion_tokens >= budget):
+            truncated = True
         metadata: dict[str, Any] = {
             "usage": usage or {},
             "response_bytes": response_bytes,
@@ -541,6 +560,8 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             "reasoning_bytes": reasoning_bytes,
             "max_tokens": budget,
             "reasoning_effort": effort,
+            "finish_reason": finish_reason,
+            "truncated": truncated,
         }
         soft_limit = max(256, int(self.settings.response_soft_limit_bytes))
         if max(response_bytes, content_bytes + reasoning_bytes) > soft_limit:
@@ -564,6 +585,101 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 setattr(exc, "payload", {"diagnostics": attempts})
         except Exception:  # noqa: BLE001
             pass
+
+    async def _continue_truncated(
+        self, base_messages: list[dict[str, str]], first_content: str, *,
+        session_id: str, attempt_index: int, timeout: float | None,
+        attempts: list[dict[str, Any]],
+    ) -> tuple[str, str, dict[str, Any]]:
+        accumulated = first_content
+        last_reasoning = ""
+        chunk_budget = max(64, min(
+            int(self.settings.continuation_max_tokens),
+            int(self.settings.max_tokens),
+        ))
+        max_cont = max(0, int(self.settings.max_truncation_continuations))
+        lower_budgets = [b for b in self._retry_budgets() if b < chunk_budget]
+        instruction = (
+            "\n\n【续写要求】上一条回复因输出预算被截断。请紧接已输出内容的断点"
+            "继续输出剩余部分：不要重复已输出内容，不要重新开头，不要寒暄或解释，"
+            "保持原格式与结构完整。"
+        )
+        for cont in range(1, max_cont + 1):
+            continuation_messages = [
+                *base_messages,
+                {"role": "assistant", "content": accumulated[-6000:]},
+                {"role": "user", "content": instruction},
+            ]
+            fitted, _ = self._fit_messages_bytes(continuation_messages)
+            chunk_budgets = [chunk_budget, *lower_budgets]
+            next_needed = False
+            for b_index, b in enumerate(chunk_budgets, start=1):
+                input_text = "\n".join(
+                    str(item.get("content") or "") for item in fitted
+                )
+                diagnostic: dict[str, Any] = {
+                    "agent": self.name,
+                    "session_id": session_id,
+                    "model": self.settings.model,
+                    "attempt": attempt_index,
+                    "continuation": cont,
+                    "attempts": len(attempts) + 1,
+                    "max_tokens": b,
+                    "reasoning_effort": "low",
+                    "input_chars": len(input_text),
+                    "input_bytes": len(input_text.encode("utf-8")),
+                    "task_truncated": False,
+                    "original_task_bytes": None,
+                    "sent_task_bytes": None,
+                }
+                try:
+                    chunk, last_reasoning, chunk_meta = await self._chat(
+                        fitted, timeout, max_tokens=b, reasoning_effort="low",
+                    )
+                except AdapterError as exc:
+                    diagnostic["result"] = (
+                        "payload_too_large" if self._payload_too_large(exc) else "error"
+                    )
+                    diagnostic["error"] = str(exc)[:300]
+                    attempts.append(diagnostic)
+                    if self._payload_too_large(exc) and b_index < len(chunk_budgets):
+                        continue
+                    self._attach_diagnostics(exc, attempts)
+                    raise
+                if chunk_meta.get("truncated"):
+                    diagnostic["result"] = "truncated"
+                    diagnostic["finish_reason"] = chunk_meta.get("finish_reason")
+                    diagnostic["response_bytes"] = chunk_meta.get("response_bytes")
+                    attempts.append(diagnostic)
+                    accumulated += chunk
+                    log.warning(
+                        "WorkBuddy IPC 续写片段仍被截断：session=%s continuation=%d "
+                        "max_tokens=%s finish_reason=%s",
+                        session_id, cont, b, chunk_meta.get("finish_reason"),
+                    )
+                    next_needed = True
+                    break
+                diagnostic["result"] = "success"
+                diagnostic["response_bytes"] = chunk_meta.get("response_bytes")
+                attempts.append(diagnostic)
+                accumulated += chunk
+                return accumulated, last_reasoning, {
+                    **chunk_meta,
+                    "truncated": False,
+                    "continuations": cont,
+                    "continuation_recovered": True,
+                    "output_budget": b,
+                    "reasoning_effort_used": "low",
+                    "retry_attempts": len(attempts),
+                    "workbuddy_diagnostics": attempts,
+                }
+            if not next_needed:
+                break
+        raise AdapterRemoteError(
+            "WorkBuddy 回复多段续写后仍被截断："
+            f"最多续写 {max_cont} 段（每段 {chunk_budget} tokens）仍未完成。",
+            payload={"diagnostics": attempts},
+        )
 
     async def send_message(self, session_id: str, text: str, *,
                            timeout: float | None = None) -> MessageRef:
@@ -683,6 +799,42 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                         messages, timeout,
                         max_tokens=budget, reasoning_effort=effort,
                     )
+                    if metadata.get("truncated"):
+                        diagnostic["result"] = "truncated"
+                        diagnostic["finish_reason"] = metadata.get("finish_reason")
+                        diagnostic["response_bytes"] = metadata.get("response_bytes")
+                        attempts.append(diagnostic)
+                        log.warning(
+                            "WorkBuddy IPC 回复被输出预算截断：session=%s attempt=%d "
+                            "max_tokens=%s finish_reason=%s completion_tokens=%s",
+                            session_id, attempt_index, budget,
+                            metadata.get("finish_reason"),
+                            (metadata.get("usage") or {}).get("completion_tokens"),
+                        )
+                        if self._fallback_for_session(session_id) is not None:
+                            return await self._send_via_fallback(
+                                session_id, text, timeout, attempts,
+                                reason="workbuddy_ipc_truncated",
+                            )
+                        if (self.settings.continue_on_truncation
+                                and int(self.settings.max_truncation_continuations) > 0):
+                            content, reasoning, metadata = await self._continue_truncated(
+                                body_messages, content,
+                                session_id=session_id, attempt_index=attempt_index,
+                                timeout=timeout, attempts=attempts,
+                            )
+                            used_budget = int(
+                                metadata.get("output_budget") or budget
+                            )
+                            used_effort = "low"
+                            break
+                        raise AdapterRemoteError(
+                            "WorkBuddy 回复被 max_tokens 截断（finish_reason="
+                            f"{metadata.get('finish_reason')}，budget={budget}）；"
+                            "为避免把不完整方案带入讨论，已停止。请配置 fallback_acp、"
+                            "启用 continue_on_truncation、降低任务复杂度或提高 max_tokens。",
+                            payload={"diagnostics": attempts},
+                        )
                     diagnostic["result"] = "success"
                     diagnostic["response_bytes"] = metadata.get("response_bytes")
                     attempts.append(diagnostic)
@@ -698,6 +850,9 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                     )
                     break
                 except AdapterError as exc:
+                    if diagnostic.get("result") == "truncated":
+                        self._attach_diagnostics(exc, attempts)
+                        raise
                     diagnostic["result"] = (
                         "payload_too_large" if self._payload_too_large(exc) else "error"
                     )

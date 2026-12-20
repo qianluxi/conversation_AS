@@ -797,6 +797,175 @@ def test_ipc_fallback_setup_failure_keeps_ipc_diagnostics() -> None:
     )
 
 
+def test_truncated_ipc_reply_routes_to_acp_or_fails_explicitly() -> None:
+    import base64
+
+    from agentorchestrator.adapters.base import (
+        AdapterRemoteError,
+        AgentAdapter,
+        AgentReply,
+        MessageRef,
+    )
+
+    class FakeFallback(AgentAdapter):
+        kind = "test"
+
+        def __init__(self) -> None:
+            super().__init__("fallback")
+            self.sent: list[str] = []
+
+        async def health_check(self):
+            from agentorchestrator.adapters.base import HealthStatus
+            return HealthStatus(True)
+
+        async def create_session(self, run_id, config=None):
+            return f"acp-{run_id}"
+
+        async def send_message(self, session_id, text, *, timeout=None):
+            self.sent.append(text)
+            return MessageRef(session_id=session_id, message_id="acp-1")
+
+        async def wait_response(self, ref, *, timeout=None):
+            return AgentReply(session_id=ref.session_id, text="ACP 完整回答")
+
+        async def cancel(self, session_id):
+            return None
+
+    raw = (
+        'data: {"choices":[{"delta":{"content":"被截断的回答"},"finish_reason":"length"}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+    body_b64 = base64.b64encode(raw).decode("ascii")
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.calls += 1
+            return {"status": 200, "body_b64": body_b64}
+
+    async def scenario(adapter):
+        session_id = await adapter.create_session("run-truncated")
+        return await adapter.chat(session_id, "请输出完整方案")
+
+    fallback = FakeFallback()
+    pipe = FakePipe()
+    with_fallback = WorkBuddyIpcAdapter(
+        "workbuddy", WorkBuddyIpcSettings(fallback_acp=None),
+        fallback_adapter=fallback,
+    )
+    with_fallback._pipe = pipe
+    reply = run(scenario(with_fallback))
+    assert reply.text == "ACP 完整回答"
+    assert fallback.sent == ["请输出完整方案"]
+    assert reply.metadata["fallback_used"] == "acp"
+    assert reply.metadata["fallback_reason"] == "workbuddy_ipc_truncated"
+    assert reply.metadata["ipc_diagnostics"][0]["result"] == "truncated"
+
+    pipe2 = FakePipe()
+    no_fallback = WorkBuddyIpcAdapter(
+        "workbuddy", WorkBuddyIpcSettings(continue_on_truncation=False),
+    )
+    no_fallback._pipe = pipe2
+    with pytest.raises(AdapterRemoteError, match="截断") as exc_info:
+        run(scenario(no_fallback))
+    assert pipe2.calls == 1
+    assert exc_info.value.payload["diagnostics"][0]["result"] == "truncated"
+
+
+def test_truncated_ipc_reply_continues_without_acp() -> None:
+    import base64
+    import json
+
+    def sse(text: str, finish_reason: str) -> str:
+        payload = {
+            "choices": [{
+                "delta": {"content": text}, "finish_reason": finish_reason,
+            }],
+        }
+        raw = f"data: {json.dumps(payload, ensure_ascii=False)}\n\ndata: [DONE]\n\n"
+        return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    responses = [sse("方案前半部分。", "length"), sse("方案后半部分。", "stop")]
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.requests: list[dict] = []
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.requests.append(request)
+            return {"status": 200, "body_b64": responses[len(self.requests) - 1]}
+
+    pipe = FakePipe()
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_tokens=1024, retry_max_tokens=[512, 256],
+            continue_on_truncation=True, max_truncation_continuations=3,
+        ),
+    )
+    adapter._pipe = pipe
+
+    async def scenario():
+        session_id = await adapter.create_session("run-continue")
+        return await adapter.chat(session_id, "请输出完整方案")
+
+    reply = run(scenario())
+    assert reply.text == "方案前半部分。方案后半部分。"
+    assert len(pipe.requests) == 2
+    first_body = json.loads(base64.b64decode(pipe.requests[0]["body_b64"]))
+    second_body = json.loads(base64.b64decode(pipe.requests[1]["body_b64"]))
+    assert first_body["max_tokens"] == 1024
+    assert second_body["max_tokens"] == 1024
+    assert "续写要求" in second_body["messages"][-1]["content"]
+    assert reply.metadata["continuation_recovered"] is True
+    assert reply.metadata["continuations"] == 1
+    assert reply.metadata["truncated"] is False
+    assert reply.metadata["workbuddy_diagnostics"][0]["result"] == "truncated"
+    assert reply.metadata["workbuddy_diagnostics"][-1]["result"] == "success"
+
+
+def test_truncated_ipc_reply_supports_eight_continuations_by_default() -> None:
+    import base64
+    import json
+
+    def sse(text: str, finish_reason: str) -> str:
+        payload = {
+            "choices": [{
+                "delta": {"content": text}, "finish_reason": finish_reason,
+            }],
+        }
+        raw = f"data: {json.dumps(payload, ensure_ascii=False)}\n\ndata: [DONE]\n\n"
+        return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    responses = [sse(f"段{i}", "length") for i in range(1, 8)]
+    responses.append(sse("完。", "stop"))
+
+    class FakePipe:
+        def __init__(self) -> None:
+            self.requests: list[dict] = []
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            self.requests.append(request)
+            return {"status": 200, "body_b64": responses[len(self.requests) - 1]}
+
+    pipe = FakePipe()
+    adapter = WorkBuddyIpcAdapter("workbuddy", WorkBuddyIpcSettings())
+    adapter._pipe = pipe
+
+    async def scenario():
+        session_id = await adapter.create_session("run-eight")
+        return await adapter.chat(session_id, "请输出很长的完整方案")
+
+    reply = run(scenario())
+    assert reply.text == "".join(f"段{i}" for i in range(1, 8)) + "完。"
+    assert len(pipe.requests) == 8
+    assert reply.metadata["continuation_recovered"] is True
+    assert reply.metadata["continuations"] == 7
+    assert reply.metadata["truncated"] is False
+
+
 def test_ipc_response_soft_limit_uses_utf8_bytes_and_reasoning() -> None:
     import base64
 

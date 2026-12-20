@@ -110,6 +110,12 @@ reject_task_truncation: true
 - 首次请求使用 `max_tokens`；每次 `E_PAYLOAD_TOO_LARGE` 后依次降低输出预算并
   加强压缩提示，最多 4 次尝试；
 - 响应软限制按 UTF-8 字节计算，同时统计正文与 `reasoning_content`；
+- 解析 `finish_reason` 与 `completion_tokens`；若回复被 `max_tokens` 截断
+  （`finish_reason=length` 或 completion 达到预算），不把不完整文本当作成功：
+  配置 `fallback_acp` 时自动切到 ACP；否则默认从断点续写
+  （`continue_on_truncation=true`，每段 `continuation_max_tokens=1024`，默认
+  最多 `max_truncation_continuations=8` 段，可配置到 10），把多段回复拼接后返回；每段仍在限制内，
+  因此不需要 ACP/OAuth。全部片段仍截断时明确失败；
 - 当前任务文本限制 `max_task_bytes`，历史 + 当前任务总输入限制
   `max_input_bytes`；压缩重试追加的输出约束也计入最终预算；默认
   `reject_task_truncation=true` 拒绝静默截断，设为 `false` 时截断并记录
