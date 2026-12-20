@@ -102,14 +102,27 @@ max_tokens: 2048
 retry_max_tokens: [1024, 512, 256]
 reasoning_effort: low
 response_soft_limit_bytes: 262144
+max_input_bytes: 65536
+max_task_bytes: 32768
 ```
 
 - 首次请求使用 `max_tokens`；每次 `E_PAYLOAD_TOO_LARGE` 后依次降低输出预算并
   加强压缩提示，最多 4 次尝试；
 - 响应软限制按 UTF-8 字节计算，同时统计正文与 `reasoning_content`；
+- 当前任务文本限制 `max_task_bytes`，历史 + 当前任务总输入限制
+  `max_input_bytes`，超出时保留首尾并截断/丢弃最旧历史；
 - 每次尝试的 agent、session、attempt、预算、输入/响应字节与结果会写入日志，并
-  保存到回复消息的 `metadata.adapter.workbuddy_diagnostics`；
+  保存到回复消息的 `metadata.adapter.workbuddy_diagnostics`；失败消息的
+  `metadata.error_payload.diagnostics` 也会持久化，并在 UI「消息」页
+  「适配器诊断」中展示；
 - 全部尝试仍然超限时明确失败，不会返回空回复或把不完整结果当成功。
+
+**长响应任务的可选通道**：仓库已提供 `workbuddy_acp` 适配器（HTTP SSE +
+JSON-RPC 2.0，逐块接收 `agent_message_chunk`），不经过 `http.fetch` 的 640KB
+inline 限制。它需要企业/云端任务 OAuth 权限（`user.task.readable` /
+`user.task.invokable`）；没有 ACP 权限时只能使用本 IPC 适配器的有界保护。
+WorkBuddy 桌面端后续若提供分块/流式 pipe 或大响应外部存储，可替换
+`http.fetch` 路径。
 
 ## 已知限制
 

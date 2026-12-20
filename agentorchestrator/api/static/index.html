@@ -881,6 +881,32 @@ function renderSteps(steps) {
     </tr>`).join("")}</tbody></table>`;
 }
 
+function renderMessageDiagnostics(message) {
+  const meta = message.metadata || {};
+  const adapter = meta.adapter || {};
+  const errorPayload = meta.error_payload || {};
+  const diagnostics = Array.isArray(adapter.workbuddy_diagnostics)
+    ? adapter.workbuddy_diagnostics
+    : (Array.isArray(errorPayload.diagnostics) ? errorPayload.diagnostics : []);
+  if (!diagnostics.length) return "";
+  const rows = diagnostics.map(item => `<tr>
+    <td>${esc(item.attempt ?? "")}</td>
+    <td>${esc(item.max_tokens ?? "")}</td>
+    <td>${esc(item.reasoning_effort ?? "")}</td>
+    <td>${esc(item.input_bytes ?? "")}</td>
+    <td>${esc(item.response_bytes ?? "")}</td>
+    <td>${esc(item.result ?? "")}</td>
+    <td class="muted" style="word-break:break-all">${esc((item.error || "").slice(0, 240))}</td>
+  </tr>`).join("");
+  return `<details style="padding:8px 12px 0">
+    <summary>适配器诊断（${diagnostics.length} 次尝试）</summary>
+    <table><thead><tr>
+      <th>attempt</th><th>max_tokens</th><th>effort</th>
+      <th>input_bytes</th><th>response_bytes</th><th>result</th><th>error</th>
+    </tr></thead><tbody>${rows}</tbody></table>
+  </details>`;
+}
+
 function renderMessages(messages) {
   if (!messages.length) { $("tab-messages").innerHTML = `<div class="empty">暂无消息。</div>`; return; }
   $("tab-messages").innerHTML = messages.map(message => `
@@ -890,6 +916,7 @@ function renderMessages(messages) {
         <span class="muted">${fmtTime(message.created_at)}</span>
       </summary>
       ${message.error ? `<div class="error" style="padding:8px 12px 0">${esc(message.error)}</div>` : ""}
+      ${renderMessageDiagnostics(message)}
       <pre>${esc(message.content)}</pre>
     </details>`).join("");
 }

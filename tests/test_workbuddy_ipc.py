@@ -206,6 +206,109 @@ def test_ipc_retries_descending_budgets_until_success_or_final_error() -> None:
     ]
 
 
+def test_ipc_wbipc_error_chain_retries_through_map_error() -> None:
+    import base64
+    import json
+
+    class FakeWbipcError(Exception):
+        def __init__(self, code: str, message: str) -> None:
+            super().__init__(f"{code}: {message}")
+            self.code = code
+            self.message = message
+
+    class FakeModule:
+        WbipcError = FakeWbipcError
+
+    class FakePipe:
+        def __init__(self, body_b64: str) -> None:
+            self.body_b64 = body_b64
+            self.calls: list[dict] = []
+
+        def invoke(self, method: str, request: dict, timeout=60.0):
+            assert method == "http.fetch"
+            self.calls.append(request)
+            if len(self.calls) == 1:
+                raise FakeWbipcError(
+                    "E_PAYLOAD_TOO_LARGE",
+                    "response exceeds inline limit of 655360 bytes",
+                )
+            return {"status": 200, "body_b64": self.body_b64}
+
+    raw = (
+        'data: {"choices":[{"delta":{"content":"链路重试成功"}}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+    pipe = FakePipe(base64.b64encode(raw).decode("ascii"))
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_tokens=2048, retry_max_tokens=[1024, 512, 256],
+        ),
+    )
+    adapter._module = FakeModule()
+    adapter._pipe = pipe
+
+    async def scenario():
+        session_id = await adapter.create_session("run-ipc-chain")
+        return await adapter.chat(session_id, "请给出方案")
+
+    reply = run(scenario())
+    assert reply.text == "链路重试成功"
+    assert len(pipe.calls) == 2
+    first = json.loads(base64.b64decode(pipe.calls[0]["body_b64"]))
+    second = json.loads(base64.b64decode(pipe.calls[1]["body_b64"]))
+    assert first["max_tokens"] == 2048
+    assert second["max_tokens"] == 1024
+    assert reply.metadata["retry_attempts"] == 2
+    assert reply.metadata["workbuddy_diagnostics"][0]["result"] == "payload_too_large"
+
+
+def test_ipc_caps_current_task_and_history_input_bytes() -> None:
+    import base64
+    import json
+
+    captured: list[list[dict]] = []
+
+    async def fake_invoke(request, timeout):
+        body = json.loads(base64.b64decode(request["body_b64"]).decode("utf-8"))
+        captured.append(body["messages"])
+        raw = (
+            'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return {
+            "status": 200,
+            "body_b64": base64.b64encode(raw).decode("ascii"),
+        }
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_input_bytes=1024, max_task_bytes=512, max_tokens=256,
+            retry_max_tokens=[],
+        ),
+    )
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+    adapter._history["run-input"] = [
+        {"role": "user", "content": "旧问题" * 300},
+        {"role": "assistant", "content": "旧回答" * 300},
+    ]
+
+    async def scenario():
+        ref = await adapter.send_message("run-input", "当前任务描述" * 500)
+        return await adapter.wait_response(ref)
+
+    reply = run(scenario())
+    assert reply.text == "OK"
+    messages = captured[0]
+    last_bytes = len(messages[-1]["content"].encode("utf-8"))
+    total_bytes = sum(len(item["content"].encode("utf-8")) for item in messages)
+    assert last_bytes <= 512
+    assert total_bytes <= 1024
+    assert "内容过长，已截断" in messages[-1]["content"]
+    assert messages[-1]["content"].startswith("当前任务描述")
+
+
 def test_ipc_response_soft_limit_uses_utf8_bytes_and_reasoning() -> None:
     import base64
 

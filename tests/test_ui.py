@@ -80,6 +80,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "讨论进行中" in page.text
             assert "讨论未收敛，执行已阻断" in page.text
             assert "仍有未确认消息" in page.text
+            assert "适配器诊断" in page.text
             assert "自治级别" in page.text
             assert "Agent 提问策略" in page.text
             assert "必须产生代码改动" in page.text

@@ -233,6 +233,8 @@ class WorkBuddyIpcSettings(BaseModel):
     timeout: float = 3600.0
     history_limit: int = 20
     max_history_chars: int = 120000
+    max_input_bytes: int = Field(default=65536, ge=1024, le=524288)
+    max_task_bytes: int = Field(default=32768, ge=512, le=262144)
     response_soft_limit_bytes: int = Field(default=262144, ge=256, le=655360)
     compact_reply_chars: int = 6000
     max_tokens: int = Field(default=2048, ge=64, le=8192)

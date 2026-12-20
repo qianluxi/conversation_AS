@@ -262,6 +262,51 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 break
             del history[:2]
 
+    @staticmethod
+    def _truncate_utf8(text: str, limit: int) -> str:
+        raw = text.encode("utf-8")
+        if len(raw) <= limit:
+            return text
+        marker = "\n…（内容过长，已截断）\n"
+        marker_bytes = marker.encode("utf-8")
+        if limit <= len(marker_bytes):
+            return marker_bytes[:max(0, limit)].decode("utf-8", "ignore")
+        budget = limit - len(marker_bytes)
+        head_budget = budget * 2 // 3
+        tail_budget = budget - head_budget
+        head = raw[:head_budget].decode("utf-8", "ignore")
+        tail = raw[-tail_budget:].decode("utf-8", "ignore") if tail_budget else ""
+        return head + marker + tail
+
+    def _fit_messages_bytes(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
+        if not messages:
+            return []
+        task_limit = max(256, min(
+            int(self.settings.max_task_bytes), int(self.settings.max_input_bytes),
+        ))
+        last = dict(messages[-1])
+        last["content"] = self._truncate_utf8(
+            str(last.get("content") or ""), task_limit,
+        )
+        used = len(str(last["content"]).encode("utf-8"))
+        budget = max(0, int(self.settings.max_input_bytes) - used)
+        kept: list[dict[str, str]] = []
+        for item in reversed(messages[:-1]):
+            role = str(item.get("role") or "user")
+            content = str(item.get("content") or "")
+            raw = content.encode("utf-8")
+            if len(raw) > budget:
+                if budget > 256:
+                    kept.append({
+                        "role": role,
+                        "content": self._truncate_utf8(content, budget),
+                    })
+                break
+            kept.append({"role": role, "content": content})
+            budget -= len(raw)
+        kept.reverse()
+        return [*kept, last]
+
     def _compact_messages(self, messages: list[dict[str, str]], *,
                           level: int = 1,
                           max_tokens: int | None = None) -> list[dict[str, str]]:
@@ -413,7 +458,9 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         async with self._send_lock:
             history = self._history.setdefault(session_id, [])
             self._fit_history(history)
-            base_messages = [*history, {"role": "user", "content": text}]
+            base_messages = self._fit_messages_bytes(
+                [*history, {"role": "user", "content": text}]
+            )
             budgets = [max(64, int(self.settings.max_tokens)), *self._retry_budgets()]
             compacted = bool(self._force_compact)
             self._force_compact = False

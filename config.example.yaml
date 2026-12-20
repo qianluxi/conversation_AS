@@ -15,6 +15,8 @@ agents:
     # 长对话/长回复保护：超过字符预算时压缩历史；响应字节接近 WorkBuddy IPC
     # 640KB inline 限制时，下一次请求自动要求精简。
     max_history_chars: 120000
+    max_input_bytes: 65536
+    max_task_bytes: 32768
     response_soft_limit_bytes: 262144
     compact_reply_chars: 6000
     # 输出预算：单次响应硬上限 655360 bytes，SSE 分片会放大字节数；

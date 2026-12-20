@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.28.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.29.0 |
 
 ## OpenCode
 
@@ -151,6 +151,10 @@
   `[1024, 512, 256]`（最多 4 次尝试），逐次加强压缩与输出限制；响应软限制改为
   UTF-8 字节数并同时计入 reasoning，默认 262144 bytes；记录逐次诊断并保存到
   回复消息 `metadata.adapter.workbuddy_diagnostics`；所有调用统一受保护。
+- 0.29.0：补齐真实 `WbipcError → _map_wbipc_error → _invoke → send_message`
+  链路测试；消息页展示「适配器诊断」；新增输入字节预算 `max_task_bytes=32768` /
+  `max_input_bytes=65536`；文档明确当前 IPC 宿主无流式接口，长响应可切换已有
+  `workbuddy_acp` 适配器。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
