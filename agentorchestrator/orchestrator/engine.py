@@ -285,9 +285,17 @@ class Conversation:
 
     def _mark_failed(self, outgoing: Message, step: Step | None,
                      exc: Exception, *, phase: str) -> None:
-        self.store.update_message(
-            outgoing.message_id, status=MessageStatus.FAILED, error=str(exc),
-        )
+        fields: dict[str, Any] = {
+            "status": MessageStatus.FAILED,
+            "error": str(exc),
+        }
+        error_payload = getattr(exc, "payload", None)
+        if error_payload is not None:
+            fields["metadata"] = {
+                **(outgoing.metadata or {}),
+                "error_payload": error_payload,
+            }
+        self.store.update_message(outgoing.message_id, **fields)
         if step is not None:
             self.store.finish_step(step.step_id, StepState.FAILED, error=str(exc))
             self.event("step_failed", step_id=step.step_id,
@@ -298,6 +306,12 @@ class Conversation:
 
     def _complete(self, outgoing: Message, reply: AgentReply, binding: SessionBinding,
                   step: Step | None) -> AgentReply:
+        reply_metadata: dict[str, Any] = {
+            "stop_reason": reply.stop_reason,
+            "usage": reply.usage,
+        }
+        if reply.metadata:
+            reply_metadata["adapter"] = reply.metadata
         reply_message = Message(
             run_id=self.run_id, turn_id=outgoing.turn_id, from_agent=outgoing.to_agent,
             to_agent=outgoing.from_agent, content=reply.text,
@@ -305,7 +319,7 @@ class Conversation:
             provider_session_id=binding.provider_session_id,
             provider_message_id=reply.provider_message_id,
             reply_to=outgoing.message_id,
-            metadata={"stop_reason": reply.stop_reason, "usage": reply.usage},
+            metadata=reply_metadata,
         )
         next_turn = max(self.turn, outgoing.turn_id + 1)
         self.store.complete_exchange(

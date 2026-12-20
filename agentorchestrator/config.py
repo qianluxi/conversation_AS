@@ -233,10 +233,12 @@ class WorkBuddyIpcSettings(BaseModel):
     timeout: float = 3600.0
     history_limit: int = 20
     max_history_chars: int = 120000
-    response_soft_limit_chars: int = 380000
+    response_soft_limit_bytes: int = Field(default=262144, ge=256, le=655360)
     compact_reply_chars: int = 6000
     max_tokens: int = Field(default=2048, ge=64, le=8192)
-    compact_max_tokens: int = Field(default=1024, ge=64, le=8192)
+    retry_max_tokens: list[int] = Field(
+        default_factory=lambda: [1024, 512, 256],
+    )
     reasoning_effort: Literal["low", "medium", "high"] | None = "low"
     library_path: str | None = None
 

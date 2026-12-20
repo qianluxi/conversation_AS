@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.27.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.28.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -422,13 +422,23 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
 
 - 请求体默认携带输出预算 `max_tokens: 2048` 与 `reasoning_effort: low`，
   从源头限制模型输出和 SSE 响应体积，避免长讨论时生成 >640KB 的响应；
+- 当前 WorkBuddy 宿主只开放 `http.fetch`（没有分块/流式 pipe），一次返回完整
+  SSE 的 640KB inline 硬限制仍由 WorkBuddy 侧决定；本适配器通过递减输出预算与
+  有界重试降低失败概率，长期替代方案是官方 ACP 等真正可流式读取的通道；
 - 超过 `max_history_chars` 时压缩最旧历史；
 - 上次响应接近限制时，下一次请求自动附加“精简输出”约束；
-- 捕获 `E_PAYLOAD_TOO_LARGE` 后压缩上下文、把 `max_tokens` 收紧到
-  `compact_max_tokens`（默认 1024）、保持 `reasoning_effort: low` 后重试一次；
+- 捕获 `E_PAYLOAD_TOO_LARGE` 后执行有上限的递减重试：`retry_max_tokens` 默认
+  `[1024, 512, 256]`（加首次请求最多 4 次尝试），每次进一步压缩历史/输出要求并
+  保持 `reasoning_effort: low`；
+- 每次尝试记录诊断信息（agent、session、attempt、max_tokens、reasoning_effort、
+  输入字符/字节、响应字节、结果），写入日志并保存在回复消息的
+  `metadata.adapter.workbuddy_diagnostics`；
+- 响应软限制使用 UTF-8 字节数，同时统计 `content` 与 `reasoning`；默认
+  `response_soft_limit_bytes=262144`，远低于 640KB 硬限制；
+- 所有 Planner/Reviewer/讨论调用都在适配器层统一获得上述保护，不再只覆盖契约生成；
 - 讨论契约仍然超限时，使用讨论摘要生成降级的 ImplementationContract/AnalysisBrief，
   继续执行；
-- 仍失败时明确报错，不静默丢失；
+- 所有重试仍失败时明确报错（包含尝试次数、预算序列、最后错误与诊断），不静默丢失；
 - 交付物 md 超过 120,000 字符时拆分到同目录的 `<run_id>.parts/part-NN.md`，主文件保留
   头部和分片链接。
 

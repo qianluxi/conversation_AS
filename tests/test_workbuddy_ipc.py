@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from agentorchestrator.adapters.workbuddy_ipc import WorkBuddyIpcAdapter
 from agentorchestrator.config import WorkBuddyIpcSettings
 
@@ -113,7 +115,8 @@ def test_ipc_limits_output_tokens_and_tightens_retry() -> None:
     adapter = WorkBuddyIpcAdapter(
         "workbuddy",
         WorkBuddyIpcSettings(
-            max_tokens=2048, compact_max_tokens=1024, reasoning_effort="low",
+            max_tokens=2048, retry_max_tokens=[1024, 512, 256],
+            reasoning_effort="low",
         ),
     )
     adapter._invoke = fake_invoke  # type: ignore[method-assign]
@@ -130,6 +133,108 @@ def test_ipc_limits_output_tokens_and_tightens_retry() -> None:
     assert requests[1]["max_tokens"] == 1024
     assert requests[1]["reasoning_effort"] == "low"
     assert "输出限制" in requests[1]["messages"][-1]["content"]
+    assert reply.metadata["output_budget"] == 1024
+    assert reply.metadata["retry_attempts"] == 2
+    assert [item["result"] for item in reply.metadata["workbuddy_diagnostics"]] == [
+        "payload_too_large", "success",
+    ]
+
+
+def test_ipc_retries_descending_budgets_until_success_or_final_error() -> None:
+    import base64
+    import json
+
+    from agentorchestrator.adapters.base import AdapterRemoteError
+
+    def sse(text: str) -> str:
+        raw = (
+            'data: {"choices":[{"delta":{"content":"' + text + '"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    def make_adapter(failures: int):
+        requests: list[dict] = []
+
+        async def fake_invoke(request, timeout):
+            body = json.loads(base64.b64decode(request["body_b64"]).decode("utf-8"))
+            requests.append(body)
+            if len(requests) <= failures:
+                raise AdapterRemoteError(
+                    "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）："
+                    "response exceeds inline limit of 655360 bytes"
+                )
+            return {"status": 200, "body_b64": sse("最小结论")}
+
+        adapter = WorkBuddyIpcAdapter(
+            "workbuddy",
+            WorkBuddyIpcSettings(
+                max_tokens=2048, retry_max_tokens=[1024, 512, 256],
+            ),
+        )
+        adapter._invoke = fake_invoke  # type: ignore[method-assign]
+        return adapter, requests
+
+    adapter, requests = make_adapter(failures=2)
+
+    async def scenario_ok():
+        session_id = await adapter.create_session("run-ok")
+        return await adapter.chat(session_id, "请给出完整方案")
+
+    reply = run(scenario_ok())
+    assert reply.text == "最小结论"
+    assert [item["max_tokens"] for item in requests] == [2048, 1024, 512]
+    assert "严格输出限制" in requests[2]["messages"][-1]["content"]
+    assert reply.metadata["output_budget"] == 512
+    assert reply.metadata["retry_attempts"] == 3
+
+    adapter2, requests2 = make_adapter(failures=99)
+
+    async def scenario_fail():
+        session_id = await adapter2.create_session("run-fail")
+        await adapter2.chat(session_id, "请给出完整方案")
+
+    with pytest.raises(AdapterRemoteError, match="已尝试 4 次") as exc_info:
+        run(scenario_fail())
+    assert [item["max_tokens"] for item in requests2] == [2048, 1024, 512, 256]
+    assert "最小输出限制" in requests2[3]["messages"][-1]["content"]
+    assert "输出预算 [2048, 1024, 512, 256]" in str(exc_info.value)
+    assert len(exc_info.value.payload["diagnostics"]) == 4
+    assert [item["result"] for item in exc_info.value.payload["diagnostics"]] == [
+        "payload_too_large", "payload_too_large",
+        "payload_too_large", "payload_too_large",
+    ]
+
+
+def test_ipc_response_soft_limit_uses_utf8_bytes_and_reasoning() -> None:
+    import base64
+
+    raw = (
+        'data: {"choices":[{"delta":{"reasoning_content":"' + "雪" * 400 + '"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+    body_b64 = base64.b64encode(raw).decode("ascii")
+
+    async def fake_invoke(request, timeout):
+        return {"status": 200, "body_b64": body_b64}
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(response_soft_limit_bytes=512, max_tokens=256),
+    )
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+
+    async def scenario():
+        session_id = await adapter.create_session("run-bytes")
+        return await adapter.send_message(session_id, "你好")
+
+    ref = run(scenario())
+    reply = adapter._replies[ref.message_id]
+    assert reply.text == "OK"
+    assert reply.metadata["reasoning_bytes"] == 1200
+    assert reply.metadata["response_compaction_next"] is True
+    assert adapter._force_compact is True
 
 
 def test_ipc_retries_payload_too_large_with_compact_prompt() -> None:

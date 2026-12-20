@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.27.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.28.0 |
 
 ## OpenCode
 
@@ -147,6 +147,10 @@
   请求默认携带 `max_tokens=2048`、`reasoning_effort=low`；遇到超限自动压缩上下文
   并把 `max_tokens` 收紧到 `compact_max_tokens=1024` 再重试；配置项可在
   `workbuddy_ipc` 段覆盖。
+- 0.28.0：WorkBuddy 超限保护升级为统一的有界重试：`retry_max_tokens` 默认
+  `[1024, 512, 256]`（最多 4 次尝试），逐次加强压缩与输出限制；响应软限制改为
+  UTF-8 字节数并同时计入 reasoning，默认 262144 bytes；记录逐次诊断并保存到
+  回复消息 `metadata.adapter.workbuddy_diagnostics`；所有调用统一受保护。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

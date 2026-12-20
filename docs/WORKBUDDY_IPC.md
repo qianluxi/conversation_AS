@@ -91,6 +91,26 @@ python -m agentorchestrator --config config.yaml health
 因此它适合做 **planner / reviewer**（纯文本分析与结构化审查），真正的代码执行
 仍交给 OpenCode。
 
+## 响应体积保护
+
+WorkBuddy 宿主 `wb.request/http.fetch` 一次性返回完整 SSE，宿主硬限制为
+`655360` 字节（约 640KB）。当前宿主没有分块/流式 pipe，因此适配器在请求端做
+有界保护：
+
+```yaml
+max_tokens: 2048
+retry_max_tokens: [1024, 512, 256]
+reasoning_effort: low
+response_soft_limit_bytes: 262144
+```
+
+- 首次请求使用 `max_tokens`；每次 `E_PAYLOAD_TOO_LARGE` 后依次降低输出预算并
+  加强压缩提示，最多 4 次尝试；
+- 响应软限制按 UTF-8 字节计算，同时统计正文与 `reasoning_content`；
+- 每次尝试的 agent、session、attempt、预算、输入/响应字节与结果会写入日志，并
+  保存到回复消息的 `metadata.adapter.workbuddy_diagnostics`；
+- 全部尝试仍然超限时明确失败，不会返回空回复或把不完整结果当成功。
+
 ## 已知限制
 
 - 不是官方 API，无兼容性承诺；

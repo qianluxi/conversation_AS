@@ -262,19 +262,50 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 break
             del history[:2]
 
-    def _compact_messages(self, messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    def _compact_messages(self, messages: list[dict[str, str]], *,
+                          level: int = 1,
+                          max_tokens: int | None = None) -> list[dict[str, str]]:
         last = messages[-1] if messages else {"role": "user", "content": ""}
         history = messages[:-1]
-        tail = history[-2:] if len(history) >= 2 else history
-        instruction = (
-            "\n\n【输出限制】请直接给出结论和最小必要证据，"
-            f"全文控制在 {max(1000, int(self.settings.compact_reply_chars))} 字以内；"
-            "不要重复上下文、代码、历史讨论或大段清单。"
+        tail = history[-2:] if level <= 1 and len(history) >= 2 else (
+            history if level <= 1 else []
         )
+        max_chars = max(200, int(self.settings.compact_reply_chars))
+        if max_tokens is not None:
+            max_chars = max(200, min(max_chars, int(max_tokens) * 2))
+        if level <= 1:
+            instruction = (
+                "\n\n【输出限制】请直接给出结论和最小必要证据，"
+                f"全文控制在 {max_chars} 字以内；"
+                "不要重复上下文、代码、历史讨论或大段清单。"
+            )
+        elif level == 2:
+            instruction = (
+                "\n\n【严格输出限制】只输出必要结论、最小证据和最终结果，"
+                f"全文控制在 {max_chars} 字以内；"
+                "不要输出推理过程、完整代码、表格或重复清单。"
+            )
+        else:
+            instruction = (
+                "\n\n【最小输出限制】只输出最小结构化结论，"
+                f"全文控制在 {max_chars} 字以内；"
+                "不要寒暄、解释、推理或重复任务。"
+            )
         return [
             *tail,
             {"role": "user", "content": str(last.get("content") or "") + instruction},
         ]
+
+    def _retry_budgets(self) -> list[int]:
+        initial = max(64, int(self.settings.max_tokens))
+        values: set[int] = set()
+        for raw in self.settings.retry_max_tokens:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            values.add(max(64, min(8192, value)))
+        return [value for value in sorted(values, reverse=True) if value < initial]
 
     @staticmethod
     def parse_sse(text: str) -> tuple[str, str, dict[str, Any] | None]:
@@ -304,20 +335,25 @@ class WorkBuddyIpcAdapter(AgentAdapter):
 
     async def _chat(self, messages: list[dict[str, str]],
                     timeout: float | None, *,
-                    compact: bool = False) -> tuple[str, str, dict[str, Any]]:
+                    max_tokens: int | None = None,
+                    reasoning_effort: str | None = None) -> tuple[str, str, dict[str, Any]]:
         if self._chat_fn is not None:
             text = await asyncio.to_thread(self._chat_fn, messages)
             return text, "", {"mode": "test"}
 
-        max_tokens = int(self.settings.max_tokens)
-        if compact:
-            max_tokens = min(max_tokens, int(self.settings.compact_max_tokens))
-        effort = "low" if compact else self.settings.reasoning_effort
+        budget = max(64, int(
+            max_tokens if max_tokens is not None else self.settings.max_tokens
+        ))
+        effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else self.settings.reasoning_effort
+        )
         body = {
             "model": self.settings.model,
             "messages": messages,
             "stream": True,
-            "max_tokens": max_tokens,
+            "max_tokens": budget,
         }
         if effort:
             body["reasoning_effort"] = effort
@@ -350,8 +386,19 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             )
 
         content, reasoning, usage = self.parse_sse(text)
-        metadata: dict[str, Any] = {"usage": usage or {}}
-        if len(content) > max(1000, int(self.settings.response_soft_limit_chars)):
+        response_bytes = len(text.encode("utf-8"))
+        content_bytes = len(content.encode("utf-8"))
+        reasoning_bytes = len(reasoning.encode("utf-8"))
+        metadata: dict[str, Any] = {
+            "usage": usage or {},
+            "response_bytes": response_bytes,
+            "content_bytes": content_bytes,
+            "reasoning_bytes": reasoning_bytes,
+            "max_tokens": budget,
+            "reasoning_effort": effort,
+        }
+        soft_limit = max(256, int(self.settings.response_soft_limit_bytes))
+        if max(response_bytes, content_bytes + reasoning_bytes) > soft_limit:
             self._force_compact = True
             metadata["response_compaction_next"] = True
         if not content.strip() and reasoning.strip():
@@ -366,25 +413,93 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         async with self._send_lock:
             history = self._history.setdefault(session_id, [])
             self._fit_history(history)
-            messages = [*history, {"role": "user", "content": text}]
-            compacted = False
-            if self._force_compact:
-                messages = self._compact_messages(messages)
-                compacted = True
-                self._force_compact = False
-            try:
-                content, reasoning, metadata = await self._chat(
-                    messages, timeout, compact=compacted,
+            base_messages = [*history, {"role": "user", "content": text}]
+            budgets = [max(64, int(self.settings.max_tokens)), *self._retry_budgets()]
+            compacted = bool(self._force_compact)
+            self._force_compact = False
+            attempts: list[dict[str, Any]] = []
+            content = ""
+            reasoning = ""
+            metadata: dict[str, Any] = {}
+            used_budget = budgets[0]
+            used_effort = self.settings.reasoning_effort
+            for attempt_index, budget in enumerate(budgets, start=1):
+                if attempt_index == 1:
+                    messages = (
+                        self._compact_messages(
+                            base_messages, level=1, max_tokens=budget,
+                        )
+                        if compacted else base_messages
+                    )
+                else:
+                    level = min(3, max(1, attempt_index - 1))
+                    messages = self._compact_messages(
+                        base_messages, level=level, max_tokens=budget,
+                    )
+                    compacted = True
+                effort = (
+                    self.settings.reasoning_effort if attempt_index == 1 else "low"
                 )
-            except AdapterError as exc:
-                if not self._payload_too_large(exc):
-                    raise
-                log.warning("WorkBuddy 响应过大，压缩上下文并收紧输出预算后重试")
-                compacted = True
-                messages = self._compact_messages(messages)
-                content, reasoning, metadata = await self._chat(
-                    messages, timeout, compact=True,
+                input_text = "\n".join(
+                    str(item.get("content") or "") for item in messages
                 )
+                diagnostic: dict[str, Any] = {
+                    "agent": self.name,
+                    "session_id": session_id,
+                    "model": self.settings.model,
+                    "attempt": attempt_index,
+                    "attempts": len(budgets),
+                    "max_tokens": budget,
+                    "reasoning_effort": effort,
+                    "input_chars": len(input_text),
+                    "input_bytes": len(input_text.encode("utf-8")),
+                }
+                try:
+                    content, reasoning, metadata = await self._chat(
+                        messages, timeout,
+                        max_tokens=budget, reasoning_effort=effort,
+                    )
+                    diagnostic["result"] = "success"
+                    diagnostic["response_bytes"] = metadata.get("response_bytes")
+                    attempts.append(diagnostic)
+                    used_budget = budget
+                    used_effort = effort
+                    log.info(
+                        "WorkBuddy IPC 完成：agent=%s session=%s attempt=%d/%d "
+                        "max_tokens=%s reasoning_effort=%s input_chars=%d "
+                        "input_bytes=%d response_bytes=%s result=success",
+                        self.name, session_id, attempt_index, len(budgets),
+                        budget, effort, diagnostic["input_chars"],
+                        diagnostic["input_bytes"], diagnostic.get("response_bytes"),
+                    )
+                    break
+                except AdapterError as exc:
+                    diagnostic["result"] = (
+                        "payload_too_large" if self._payload_too_large(exc) else "error"
+                    )
+                    diagnostic["error"] = str(exc)[:300]
+                    attempts.append(diagnostic)
+                    if not self._payload_too_large(exc):
+                        raise
+                    log.warning(
+                        "WorkBuddy IPC 响应超限：agent=%s session=%s attempt=%d/%d "
+                        "max_tokens=%s reasoning_effort=%s input_chars=%d "
+                        "input_bytes=%d result=payload_too_large error=%s",
+                        self.name, session_id, attempt_index, len(budgets),
+                        budget, effort, diagnostic["input_chars"],
+                        diagnostic["input_bytes"], diagnostic["error"],
+                    )
+                    if attempt_index >= len(budgets):
+                        raise AdapterRemoteError(
+                            "WorkBuddy 响应超过 IPC inline 限制（E_PAYLOAD_TOO_LARGE）："
+                            f"已尝试 {len(budgets)} 次，输出预算 {budgets}；"
+                            f"最后阶段 {budget} tokens 仍失败：{exc}",
+                            payload={"diagnostics": attempts},
+                        ) from exc
+                    log.warning(
+                        "WorkBuddy IPC 重试 %d/%d：压缩上下文并降低输出预算 %s -> %s",
+                        attempt_index + 1, len(budgets), budget, budgets[attempt_index],
+                    )
             history.extend([
                 {"role": "user", "content": text},
                 {"role": "assistant", "content": content},
@@ -398,9 +513,15 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 session_id=session_id, text=content,
                 provider_message_id=message_id, stop_reason="end_turn",
                 usage=(metadata.get("usage") or {}),
-                metadata={**metadata, "model": self.settings.model,
-                          "reasoning_chars": len(reasoning),
-                          "response_compacted": compacted},
+                metadata={
+                    **metadata, "model": self.settings.model,
+                    "reasoning_chars": len(reasoning),
+                    "response_compacted": compacted,
+                    "output_budget": used_budget,
+                    "reasoning_effort_used": used_effort,
+                    "retry_attempts": len(attempts),
+                    "workbuddy_diagnostics": attempts,
+                },
             )
             return MessageRef(session_id=session_id, message_id=message_id,
                               metadata={"cache": True})
