@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.31.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.31.1 |
 
 ## OpenCode
 
@@ -164,6 +164,8 @@
   session 首次切换 ACP 后固定使用 ACP 且每个 session 独立 ACP 适配器；ACP 创建/
   提交/等待失败保留 IPC 诊断与异常分类；输入预算按最高压缩级别一次性预留；
   新增真实 ACP 回退、多消息固定通道与重启恢复测试。
+- 0.31.1：首次从 IPC 切换到 ACP 时，将已有 IPC 历史对话作为上下文合并进首条 ACP
+  请求；后续消息固定在 ACP 会话中发送，不重复注入历史。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 

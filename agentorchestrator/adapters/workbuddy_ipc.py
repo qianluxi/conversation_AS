@@ -79,6 +79,7 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         self._fallback_adapter = fallback_adapter
         self._fallback_adapters: dict[str, AgentAdapter] = {}
         self._fallback_sessions: dict[str, str] = {}
+        self._fallback_context_synced: set[str] = set()
         self._fallback_refs: dict[
             str, tuple[AgentAdapter, str, list[dict[str, Any]], str]
         ] = {}
@@ -105,16 +106,36 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         fallback = self._fallback_for_session(session_id)
         if fallback is None:
             raise AdapterError("未配置 ACP 长响应回退通道")
+        history = self._history.get(session_id) or []
+        first_switch = session_id not in self._fallback_context_synced
+        fallback_text = text
+        if history and first_switch:
+            lines = []
+            for item in history:
+                role = "用户" if item.get("role") == "user" else "助手"
+                content = str(item.get("content") or "").strip()
+                if content:
+                    lines.append(f"{role}：{content}")
+            if lines:
+                transcript = "\n".join(lines)[-12000:]
+                fallback_text = (
+                    "【从 IPC 切换到 ACP 前的对话历史（仅作上下文）】\n"
+                    f"{transcript}\n\n【当前请求】\n{text}"
+                )
         try:
             acp_session = self._fallback_sessions.get(session_id)
             if acp_session is None:
                 acp_session = await fallback.create_session(session_id)
                 self._fallback_sessions[session_id] = acp_session
-            ref = await fallback.send_message(acp_session, text, timeout=timeout)
+            ref = await fallback.send_message(
+                acp_session, fallback_text, timeout=timeout,
+            )
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, AdapterError):
                 self._attach_diagnostics(exc, attempts)
             raise
+        if first_switch:
+            self._fallback_context_synced.add(session_id)
         reason = (
             "workbuddy_ipc_payload_too_large" if attempts else "acp_session_pinned"
         )

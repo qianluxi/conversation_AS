@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.31.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.31.1`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -440,8 +440,9 @@ WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
   默认 `reject_task_truncation=true`，当前任务超限时明确拒绝发送而不是静默截断；
   设为 `false` 时保留首尾截断并在消息诊断中显示 `task_truncated` 告警；
 - 全部 IPC 重试耗尽后，如配置了 `fallback_acp`（`workbuddy_acp`），自动切换到
-  ACP SSE 长响应通道；首次切换后该 session 固定走同一 ACP 会话，不再来回切换
-  造成双上下文；每个 IPC session 使用独立 ACP 适配器实例；
+  ACP SSE 长响应通道；首次切换时把已有 IPC 对话历史作为上下文同步到首条 ACP
+  请求，之后该 session 固定走同一 ACP 会话，不再来回切换造成双上下文；每个 IPC
+  session 使用独立 ACP 适配器实例；
 - ACP 创建会话、提交消息、等待响应任一阶段失败都保留前序 IPC 诊断且不改变
   AdapterTimeout/AdapterUncertain 等异常分类；UNKNOWN 消息会保留 ref 中的
   `task_id/rpc_id/acp_session_id`，新适配器可通过控制面重新获取 link/token、

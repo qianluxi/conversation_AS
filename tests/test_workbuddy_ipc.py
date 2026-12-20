@@ -533,8 +533,8 @@ def test_ipc_falls_back_to_acp_after_all_payload_retries() -> None:
         async def send_message(self, session_id, text, *, timeout=None):
             self.sent.append(text)
             return MessageRef(
-                session_id=session_id, message_id="acp-msg-1",
-                metadata={"rpc_id": 1, "fallback": "acp"},
+                session_id=session_id, message_id=f"acp-msg-{len(self.sent)}",
+                metadata={"rpc_id": len(self.sent), "fallback": "acp"},
             )
 
         async def wait_response(self, ref, *, timeout=None):
@@ -578,14 +578,24 @@ def test_ipc_falls_back_to_acp_after_all_payload_retries() -> None:
 
     async def scenario():
         session_id = await adapter.create_session("run-fallback")
-        reply = await adapter.chat(session_id, "请生成较长分析")
+        adapter._history[session_id] = [
+            {"role": "user", "content": "旧问题"},
+            {"role": "assistant", "content": "旧回答"},
+        ]
+        reply = await adapter.chat(session_id, "请生成较长方案")
+        follow_up = await adapter.chat(session_id, "后续追问")
         await adapter.aclose()
-        return reply
+        return reply, follow_up
 
-    reply = run(scenario())
+    reply, follow_up = run(scenario())
     assert reply.text == "ACP 长响应结果"
+    assert follow_up.text == "ACP 长响应结果"
     assert len(pipe.calls) == 4
-    assert fallback.sent == ["请生成较长分析"]
+    assert len(fallback.sent) == 2
+    assert "旧问题" in fallback.sent[0]
+    assert "旧回答" in fallback.sent[0]
+    assert fallback.sent[0].endswith("【当前请求】\n请生成较长方案")
+    assert fallback.sent[1] == "后续追问"
     assert reply.metadata["fallback_used"] == "acp"
     assert len(reply.metadata["ipc_diagnostics"]) == 4
     budgets = [
