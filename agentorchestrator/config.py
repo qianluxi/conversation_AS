@@ -235,6 +235,9 @@ class WorkBuddyIpcSettings(BaseModel):
     max_history_chars: int = 120000
     response_soft_limit_chars: int = 380000
     compact_reply_chars: int = 6000
+    max_tokens: int = Field(default=2048, ge=64, le=8192)
+    compact_max_tokens: int = Field(default=1024, ge=64, le=8192)
+    reasoning_effort: Literal["low", "medium", "high"] | None = "low"
     library_path: str | None = None
 
 

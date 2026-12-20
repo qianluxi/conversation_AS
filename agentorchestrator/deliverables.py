@@ -11,6 +11,8 @@ from .messaging.schema import TERMINAL_STATUSES
 
 MAX_DELIVERABLE_CHARS = 120000
 MAX_PART_CHARS = 80000
+INHERITED_CONTEXT_CHARS = 4000
+WORKSPACE_ARTIFACT_DIR = ".conversation_as"
 
 
 def _utc_now() -> str:
@@ -24,17 +26,29 @@ def _workspace_key(workspace: str | None) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
+def _central_dir(store: Any, workspace: str | None) -> Path:
     return (
-        store.path.parent / "deliverables" / _workspace_key(workspace) / f"{run_id}.md"
+        store.path.parent / "deliverables" / _workspace_key(workspace)
     ).resolve()
+
+
+def _output_dir(store: Any, workspace: str | None) -> Path:
+    if workspace:
+        workspace_path = Path(workspace).expanduser()
+        try:
+            if workspace_path.is_dir():
+                return (workspace_path / WORKSPACE_ARTIFACT_DIR).resolve()
+        except OSError:
+            pass
+    return _central_dir(store, workspace)
+
+
+def deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
+    return _output_dir(store, workspace) / f"{run_id}.md"
 
 
 def user_deliverable_path(store: Any, run_id: str, workspace: str | None) -> Path:
-    return (
-        store.path.parent / "deliverables" / _workspace_key(workspace)
-        / f"{run_id}.user.md"
-    ).resolve()
+    return _output_dir(store, workspace) / f"{run_id}.user.md"
 
 
 def read_deliverable(path: str | Path, limit: int = 20000) -> str:
@@ -58,14 +72,66 @@ def find_latest_deliverable(
         if run.status not in TERMINAL_STATUSES:
             continue
         metadata = run.metadata or {}
-        if _workspace_key(metadata.get("workspace")) != desired:
+        run_workspace = metadata.get("workspace")
+        if _workspace_key(run_workspace) != desired:
             continue
-        path = Path(str(metadata.get("deliverable_path") or "")) if metadata.get("deliverable_path") else None
-        if path is None or not path.is_file():
-            path = deliverable_path(store, run.run_id, workspace)
-        text = read_deliverable(path)
-        if text:
-            return run, path, text
+        candidates: list[Path] = []
+        if metadata.get("deliverable_path"):
+            candidates.append(Path(str(metadata["deliverable_path"])))
+        candidates.append(deliverable_path(store, run.run_id, workspace))
+        legacy = _central_dir(store, workspace) / f"{run.run_id}.md"
+        if legacy not in candidates:
+            candidates.append(legacy)
+        for path in candidates:
+            if not path.is_file():
+                continue
+            text = read_deliverable(path)
+            if text:
+                return run, path, text
+    return None
+
+
+def find_latest_inheritable_deliverable(
+    store: Any, workspace: str | None, *, exclude_run_id: str | None = None,
+) -> tuple[Any, Path, str] | None:
+    """返回同工作区最近一个用于继承的摘要，优先用户摘要而非完整内部报告。"""
+    desired = _workspace_key(workspace)
+    for run in store.list_runs(limit=100):
+        if run.run_id == exclude_run_id:
+            continue
+        if run.status not in TERMINAL_STATUSES:
+            continue
+        metadata = run.metadata or {}
+        run_workspace = metadata.get("workspace")
+        if _workspace_key(run_workspace) != desired:
+            continue
+        user_candidates: list[Path] = []
+        if metadata.get("user_deliverable_path"):
+            user_candidates.append(Path(str(metadata["user_deliverable_path"])))
+        user_candidates.append(user_deliverable_path(store, run.run_id, workspace))
+        legacy_user = _central_dir(store, workspace) / f"{run.run_id}.user.md"
+        if legacy_user not in user_candidates:
+            user_candidates.append(legacy_user)
+        for path in user_candidates:
+            if not path.is_file():
+                continue
+            text = read_deliverable(path, limit=INHERITED_CONTEXT_CHARS)
+            if text:
+                return run, path, text
+
+        report_candidates: list[Path] = []
+        if metadata.get("deliverable_path"):
+            report_candidates.append(Path(str(metadata["deliverable_path"])))
+        report_candidates.append(deliverable_path(store, run.run_id, workspace))
+        legacy_report = _central_dir(store, workspace) / f"{run.run_id}.md"
+        if legacy_report not in report_candidates:
+            report_candidates.append(legacy_report)
+        for path in report_candidates:
+            if not path.is_file():
+                continue
+            text = read_deliverable(path, limit=INHERITED_CONTEXT_CHARS)
+            if text:
+                return run, path, text
     return None
 
 
@@ -104,6 +170,7 @@ def render_deliverable(store: Any, run_id: str) -> Path:
     after = verification.get("after") or {}
     verify_lines = [
         f"- 工作区：`{workspace or '未指定'}`",
+        f"- 校验模式：`{before.get('vcs') or 'unknown'}`",
         f"- 是否发生变化：`{verification.get('changed')}`",
     ]
     for label, snapshot in (("执行前", before), ("执行后", after)):

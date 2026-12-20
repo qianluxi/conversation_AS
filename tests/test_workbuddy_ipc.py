@@ -85,6 +85,53 @@ def test_ipc_list_models_filters_cli_models() -> None:
     assert result["current"] == "auto"
     assert [item["id"] for item in result["models"]] == ["auto", "glm-5.4"]
 
+def test_ipc_limits_output_tokens_and_tightens_retry() -> None:
+    import base64
+    import json
+
+    from agentorchestrator.adapters.base import AdapterRemoteError
+
+    requests: list[dict] = []
+
+    def sse(text: str) -> str:
+        raw = (
+            'data: {"choices":[{"delta":{"content":"' + text + '"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return base64.b64encode(raw.encode("utf-8")).decode("ascii")
+
+    async def fake_invoke(request, timeout):
+        body = json.loads(base64.b64decode(request["body_b64"]).decode("utf-8"))
+        requests.append(body)
+        if len(requests) == 1:
+            raise AdapterRemoteError(
+                "WorkBuddy IPC 错误（E_PAYLOAD_TOO_LARGE）："
+                "response exceeds inline limit of 655360 bytes"
+            )
+        return {"status": 200, "body_b64": sse("精简后的答复")}
+
+    adapter = WorkBuddyIpcAdapter(
+        "workbuddy",
+        WorkBuddyIpcSettings(
+            max_tokens=2048, compact_max_tokens=1024, reasoning_effort="low",
+        ),
+    )
+    adapter._invoke = fake_invoke  # type: ignore[method-assign]
+
+    async def scenario():
+        session_id = await adapter.create_session("run1")
+        return await adapter.chat(session_id, "请给出很长的方案")
+
+    reply = run(scenario())
+    assert reply.text == "精简后的答复"
+    assert len(requests) == 2
+    assert requests[0]["max_tokens"] == 2048
+    assert requests[0]["reasoning_effort"] == "low"
+    assert requests[1]["max_tokens"] == 1024
+    assert requests[1]["reasoning_effort"] == "low"
+    assert "输出限制" in requests[1]["messages"][-1]["content"]
+
+
 def test_ipc_retries_payload_too_large_with_compact_prompt() -> None:
     from agentorchestrator.adapters.base import AdapterRemoteError
 

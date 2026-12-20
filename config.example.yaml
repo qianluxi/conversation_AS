@@ -17,6 +17,11 @@ agents:
     max_history_chars: 120000
     response_soft_limit_chars: 380000
     compact_reply_chars: 6000
+    # 输出预算：WorkBuddy IPC 单次响应硬上限约 640KB，SSE 分片会放大字节数；
+    # 默认限制 2048 tokens 并降低 reasoning_effort，避免模型失控超限。
+    max_tokens: 2048
+    compact_max_tokens: 1024
+    reasoning_effort: low
     # 一般可自动发现；如提示找不到，手动指向：
     # library_path: D:/Program Files/WorkBuddy/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library
 

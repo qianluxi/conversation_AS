@@ -303,16 +303,24 @@ class WorkBuddyIpcAdapter(AgentAdapter):
         return "".join(content), "".join(reasoning), usage
 
     async def _chat(self, messages: list[dict[str, str]],
-                    timeout: float | None) -> tuple[str, str, dict[str, Any]]:
+                    timeout: float | None, *,
+                    compact: bool = False) -> tuple[str, str, dict[str, Any]]:
         if self._chat_fn is not None:
             text = await asyncio.to_thread(self._chat_fn, messages)
             return text, "", {"mode": "test"}
 
+        max_tokens = int(self.settings.max_tokens)
+        if compact:
+            max_tokens = min(max_tokens, int(self.settings.compact_max_tokens))
+        effort = "low" if compact else self.settings.reasoning_effort
         body = {
             "model": self.settings.model,
             "messages": messages,
             "stream": True,
+            "max_tokens": max_tokens,
         }
+        if effort:
+            body["reasoning_effort"] = effort
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         request = {
             "method": "POST",
@@ -365,14 +373,18 @@ class WorkBuddyIpcAdapter(AgentAdapter):
                 compacted = True
                 self._force_compact = False
             try:
-                content, reasoning, metadata = await self._chat(messages, timeout)
+                content, reasoning, metadata = await self._chat(
+                    messages, timeout, compact=compacted,
+                )
             except AdapterError as exc:
                 if not self._payload_too_large(exc):
                     raise
-                log.warning("WorkBuddy 响应过大，压缩上下文后重试")
+                log.warning("WorkBuddy 响应过大，压缩上下文并收紧输出预算后重试")
                 compacted = True
                 messages = self._compact_messages(messages)
-                content, reasoning, metadata = await self._chat(messages, timeout)
+                content, reasoning, metadata = await self._chat(
+                    messages, timeout, compact=True,
+                )
             history.extend([
                 {"role": "user", "content": text},
                 {"role": "assistant", "content": content},

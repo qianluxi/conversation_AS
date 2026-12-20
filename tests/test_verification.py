@@ -114,9 +114,78 @@ def test_read_only_workflow_fails_on_workspace_change(tmp_path: Path) -> None:
     store.close()
 
 
-def test_capture_workspace_non_git(tmp_path: Path) -> None:
-    snapshot = capture_workspace(tmp_path)
-    assert snapshot["available"] is False
+def test_non_git_read_only_workflow_detects_workspace_change(tmp_path: Path) -> None:
+    workspace = tmp_path / "plain-readonly"
+    workspace.mkdir()
+    store = Store(tmp_path / "plain-readonly.db")
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    adapters = {
+        "planner": _Scripted("planner", "任务方案"),
+        "worker": _WritingWorker("worker", workspace),
+        "reviewer": _Scripted("reviewer", approved),
+    }
+    conversation = Conversation(store, adapters, goal="非 git 只读")
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="非 git 只读", workspace=str(workspace),
+        read_only=True,
+    ))
+
+    assert result["approved"] is False
+    assert "只读" in (result.get("error") or "")
+    verification = conversation.get_workflow()["verification"]
+    assert verification["changed"] is True
+    assert verification["before"]["vcs"] == "filesystem"
+    assert adapters["reviewer"].calls == []
+    store.close()
+
+
+def test_capture_workspace_non_git_uses_file_fingerprint(tmp_path: Path) -> None:
+    workspace = tmp_path / "plain"
+    workspace.mkdir()
+    (workspace / ".conversation_as").mkdir()
+    (workspace / ".conversation_as" / "report.md").write_text("report\n", encoding="utf-8")
+    (workspace / "app.js").write_text("console.log(1);\n", encoding="utf-8")
+    before = capture_workspace(workspace)
+    assert before["available"] is True
+    assert before["vcs"] == "filesystem"
+    assert before["files"] == 1
+    assert workspace_changed(before, before) is False
+
+    (workspace / "app.js").write_text("console.log(2);\n", encoding="utf-8")
+    (workspace / "new.txt").write_text("new\n", encoding="utf-8")
+    after = capture_workspace(workspace)
+    assert after["available"] is True
+    assert workspace_changed(before, after) is True
+
+
+def test_non_git_workspace_accepts_code_changes(tmp_path: Path) -> None:
+    workspace = tmp_path / "plain-project"
+    workspace.mkdir()
+    store = Store(tmp_path / "plain.db")
+    approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
+    adapters = {
+        "planner": _Scripted("planner", "任务方案"),
+        "worker": _WritingWorker("worker", workspace),
+        "reviewer": _Scripted("reviewer", approved),
+    }
+    conversation = Conversation(store, adapters, goal="非 git 工程")
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="非 git 工程", workspace=str(workspace),
+        requirements={"require_code_change": True},
+    ))
+
+    assert result["approved"] is True
+    verification = conversation.get_workflow()["verification"]
+    assert verification["changed"] is True
+    assert verification["before"]["vcs"] == "filesystem"
+    assert verification["after"]["vcs"] == "filesystem"
+    assert len(adapters["reviewer"].calls) == 1
+    assert "文件内容指纹" in adapters["reviewer"].calls[0]
+    store.close()
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
 def test_capture_workspace_detects_ignored_file(tmp_path: Path) -> None:
@@ -134,8 +203,7 @@ def test_capture_workspace_detects_ignored_file(tmp_path: Path) -> None:
 
 
 def test_read_only_unavailable_verification_fails(tmp_path: Path) -> None:
-    workspace = tmp_path / "not-git"
-    workspace.mkdir()
+    workspace = tmp_path / "missing-workspace"
     store = Store(tmp_path / "verify2.db")
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     adapters = {

@@ -69,7 +69,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert "需要工具授权" in page.text
             assert "继续等待" in page.text
             assert "额外允许的外部目录" in page.text
-            assert "继承同工作区上一次的 md 交付物" in page.text
+            assert "继承同工作区上一次的用户交付摘要" in page.text
             assert "WorkBuddy 模型（Planner / Reviewer）" in page.text
             assert "双 Agent 讨论" in page.text
             assert "最少讨论轮数" in page.text

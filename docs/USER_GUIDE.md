@@ -151,11 +151,12 @@ python -m agentorchestrator --config config.yaml send --agent opencode --text "�
 选择工作目录后，协调器会把“当前工作目录”写入 Planner/Worker/Reviewer 的提示：
 “检查代码/项目”时不需要再粘贴代码，执行者应在该目录内直接使用工具检查。
 
-协调器还会在 Worker 前后独立执行 `git HEAD/status/diff` 快照，并对纳入范围的
-文件计算内容 SHA-256（覆盖被 git 忽略的文件；目录符号链接记录路径与目标）。
-扫描有文件数、总字节、单文件大小和超时限制，超限或快照不可用会返回
-`verification_unavailable`。排除目录与限制通过 `verification.*` 配置，界面会
-显示扫描统计与排除范围。
+协调器还会在 Worker 前后独立采集工作区快照：git 仓库使用 `git HEAD/status/diff`
+加文件内容 SHA-256；非 git 工作区或 git 不可用时自动切换为文件内容指纹模式
+（覆盖被 git 忽略的文件；目录符号链接记录路径与目标）。两种模式都能判定
+`require_code_change` 与只读任务是否发生文件变化。扫描有文件数、总字节、单文件
+大小和超时限制，超限或快照不可用会返回 `verification_unavailable`。排除目录与限制
+通过 `verification.*` 配置，界面会显示扫描统计与排除范围。
 当执行角色是 `plan` 时，如果快照发生变化（修改、新增、删除文件或新 commit），
 本次运行会以 `read_only_violation` 失败；快照不可用则以
 `verification_unavailable` 失败，不进入审查。
@@ -331,8 +332,10 @@ python -m agentorchestrator --config config.yaml ui
   该处理同时覆盖 OpenCode 的 `task` 子代理（按 parentID 归属当前 run）；
   启动表单的「额外允许的外部目录」可预先填写参考仓库等路径，随 run 保存并复用；
 - 每次 run 结束会生成两份 md：`<run_id>.md`（内部报告：方案/契约/执行/审查/证据）
-  和 `<run_id>.user.md`（用户摘要：结论/要点/建议）；UI 顶部「用户交付摘要」只显示
-  后者，完整内部报告路径在运行详情中展示；
+  和 `<run_id>.user.md`（用户摘要：结论/要点/建议）；指定了工作区时保存在
+  `<工作区>/.conversation_as/`，未指定工作区时回退到 `data/deliverables/`；UI 顶部
+  「用户交付摘要」只显示  后者，完整内部报告路径在运行详情中展示；勾选「继承同工作区上一次的用户交付
+  摘要」时只注入约 1–2KB 用户摘要，不注入完整内部报告；
 - 默认启用「双 Agent 讨论」：WorkBuddy 方案 + OpenCode 只读质疑，至少/最多讨论轮数
   可配置；只认最后一个非空行的 `CONSENSUS: YES/NO`，正文中的同名文本不算；讨论
   需要 OpenCode Worker 派生独立只读 Discussant，否则提交时直接报错；每轮提案、
@@ -631,9 +634,9 @@ asyncio.run(main())
 - 本地助理已用 `lock_file` 做跨进程互斥；跨进程任务队列仍未实现。
 - `resume` 只核对/补齐消息；要按节点继续工作流，请用界面的「继续此任务」。
 - ACP 重启后无法唯一关联历史轮次，会保留 `unknown`。
-- OpenCode 的工具权限由 OpenCode 自行控制；只读任务通过 `plan` + git/文件树
-  快照做双重保护。非 git 工作区会以 `verification_unavailable` 失败，不会假装
-  只读验证通过。
+- OpenCode 的工具权限由 OpenCode 自行控制；只读任务通过 `plan` + 工作区快照做
+  双重保护。非 git 工作区使用文件内容指纹模式，仍能检测修改/新增/删除；只有快照
+  本身不可用（缺目录、扫描超限等）才以 `verification_unavailable` 失败。
 - 远端 `create_session` 在结果不确定时不会写入消息记录，需要人工确认会话是否创建。
 - Reviewer 已有独立 git 证据，但协调器尚未自动执行测试/CI；完整质量门禁仍是后续工作。
 

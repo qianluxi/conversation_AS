@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_EXCLUDE_DIRS = (
-    ".git", "data", "logs", "__pycache__", ".pytest_cache", ".mypy_cache",
-    ".ruff_cache", ".venv", "venv", "node_modules", "dist", "build",
+    ".git", ".conversation_as", "data", "logs", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", ".venv", "venv", "node_modules", "dist", "build",
 )
 DEFAULT_MAX_FILES = 50_000
 DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024
@@ -103,6 +103,41 @@ def _tree_fingerprint(root: Path, exclude_dirs: set[str], *,
     )
 
 
+def _filesystem_snapshot(path: Path, base: dict[str, Any], excluded: set[str], *,
+                         max_files: int, max_total_bytes: int,
+                         max_file_bytes: int,
+                         scan_timeout: float) -> dict[str, Any]:
+    tree_hash, tree_errors, stats, limit = _tree_fingerprint(
+        path, excluded, max_files=max_files, max_total_bytes=max_total_bytes,
+        max_file_bytes=max_file_bytes, scan_timeout=scan_timeout,
+    )
+    if tree_hash is None:
+        reason = limit or "tree_walk_failed"
+        return {
+            **base,
+            **stats,
+            "vcs": "filesystem",
+            "available": False,
+            "reason": reason,
+            "detail": tree_errors[0] if tree_errors else reason,
+            "errors": tree_errors[:10],
+        }
+    return {
+        **base,
+        **stats,
+        "vcs": "filesystem",
+        "available": True,
+        "workspace": str(path.resolve()),
+        "head": "",
+        "status": "",
+        "diff_stat": "",
+        "tree_hash": tree_hash,
+        "fingerprint": hashlib.sha256(
+            f"filesystem\n{tree_hash}".encode("utf-8", "replace")
+        ).hexdigest(),
+    }
+
+
 def capture_workspace(workspace: str | Path | None,
                       exclude_dirs: list[str] | None = None, *,
                       max_files: int = DEFAULT_MAX_FILES,
@@ -117,12 +152,22 @@ def capture_workspace(workspace: str | Path | None,
     path = Path(workspace).expanduser()
     if not path.is_dir():
         return {**base, "available": False, "reason": "missing_directory"}
-    if shutil.which("git") is None:
-        return {**base, "available": False, "reason": "git_not_found"}
+    filesystem_mode = shutil.which("git") is None
+    if not filesystem_mode:
+        try:
+            inside = _git(path, ["rev-parse", "--is-inside-work-tree"])
+            filesystem_mode = (
+                inside.returncode != 0 or inside.stdout.strip() != "true"
+            )
+        except (OSError, subprocess.SubprocessError):
+            filesystem_mode = True
+    if filesystem_mode:
+        return _filesystem_snapshot(
+            path, base, excluded, max_files=max_files,
+            max_total_bytes=max_total_bytes, max_file_bytes=max_file_bytes,
+            scan_timeout=scan_timeout,
+        )
     try:
-        inside = _git(path, ["rev-parse", "--is-inside-work-tree"])
-        if inside.returncode != 0 or inside.stdout.strip() != "true":
-            return {**base, "available": False, "reason": "not_git"}
         head = _git(path, ["rev-parse", "HEAD"])
         status = _git(path, ["status", "--porcelain=v1"])
         numstat = _git(path, ["diff", "--numstat"])
@@ -172,6 +217,7 @@ def capture_workspace(workspace: str | Path | None,
     return {
         **base,
         **stats,
+        "vcs": "git",
         "available": True,
         "workspace": str(path.resolve()),
         "head": head_text,
@@ -202,6 +248,19 @@ def verification_prompt(before: dict[str, Any] | None,
             f"{reason}{'；排除目录：' + excludes if excludes else ''}）\n"
         )
     changed = workspace_changed(before, after)
+    if before.get("vcs") == "filesystem":
+        after = after or {}
+        excludes = ", ".join(before.get("exclude_dirs") or [])
+        return (
+            "【协调器实测工作区（独立证据，非 git 文件指纹模式）】\n"
+            f"- 校验模式: 文件内容指纹（非 git 工作区）\n"
+            f"- 运行前文件指纹: {before.get('tree_hash')}\n"
+            f"- 运行后文件指纹: {after.get('tree_hash') or '不可用'}\n"
+            f"- 扫描统计: {before.get('files', 0)} 个文件 / "
+            f"{before.get('bytes', 0)} bytes / {before.get('elapsed_seconds', 0)}s\n"
+            f"- 是否发生变化: {'是' if changed else ('否' if changed is False else '无法判断')}\n"
+            f"- 未纳入目录: {excludes}\n"
+        )
     before_status = (before.get("status") or "").strip() or "clean"
     after_status = (after or {}).get("status") or ""
     after_status = after_status.strip() or "clean"

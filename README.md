@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.23.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.27.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -256,14 +256,18 @@ IDLE → SUBMITTED → RUNNING → IDLE
 
 ### 5.1 独立工作区证据与只读保护
 
-协调器在 Worker 前后独立执行 `git HEAD / status / diff` 快照，并对纳入范围的
-文件计算 **内容 SHA-256**（不只是 mtime/size），把“协调器实测工作区”写入
-Reviewer 提示词和 `workflow.verification`。这不依赖模型自报的证据。
+协调器在 Worker 前后独立执行工作区快照，并对纳入范围的文件计算 **内容 SHA-256**
+（不只是 mtime/size），把“协调器实测工作区”写入 Reviewer 提示词和
+`workflow.verification`。这不依赖模型自报的证据：
+
+- git 仓库：采集 `git HEAD / status / diff`，并附加文件内容指纹；
+- 非 git 工作区或 git 不可用：自动切换为文件内容指纹模式（`vcs=filesystem`），
+  前后文件树新增/修改/删除同样可判定，`require_code_change` 不需要先 `git init`。
 
 当 OpenCode 执行角色为 `plan`（只读）时：
 
 - 前后快照发生变化 → 运行失败，原因 `read_only_violation`；
-- 工作区不是 git 仓库 / git 不可用 / 快照失败 → 运行失败，原因
+- 无法采集快照（缺少工作区、扫描超限、文件树不可读等）→ 运行失败，原因
   `verification_unavailable`（fail-closed，不把“无法验证”当作通过）。
 
 文件树指纹默认排除 `.git`、`data`、`logs`、`.venv`、`node_modules` 等目录
@@ -362,23 +366,35 @@ opencode:
 
 ### 交付物与继承
 
-每个 run 结束会生成两份 md：
+每个 run 结束会生成两份 md。指定了工作区时，交付物写入用户工程目录：
 
 ```text
-data/deliverables/<workspace-hash>/<run_id>.md        # 内部报告
-data/deliverables/<workspace-hash>/<run_id>.user.md   # 用户交付摘要
+<workspace>/.conversation_as/<run_id>.md        # 内部报告
+<workspace>/.conversation_as/<run_id>.user.md   # 用户交付摘要
 ```
+
+未指定工作区（或工作区目录不存在）时，回退到：
+
+```text
+data/deliverables/<workspace-hash>/<run_id>.md
+data/deliverables/<workspace-hash>/<run_id>.user.md
+```
+
+`.conversation_as` 默认从工作区校验快照中排除，避免运行报告被当作源码变更；
+旧版本保存在 `data/deliverables/` 的交付物仍可通过 `run.metadata` 路径读取和继承。
 
 - 用户摘要只包含目标、结论/要点/建议；UI 的「用户交付摘要」显示这份内容。
 - 内部报告包含方案/契约、执行明细、审查、证据和工作区验证；路径记录在
   `run.metadata.deliverable_path`。
 - 用户摘要路径记录在 `run.metadata.user_deliverable_path`。
-- 页面加载后自动选中最新 run；避免刷新后停留在旧交付物。
+- 页面加载后自动选中最新 run；避免刷新后停留在旧交付物；
+- 继承时只读取用户摘要，避免把完整内部报告（约 12KB）注入下一轮讨论导致模型输出过大。
 
-启动表单可勾选「继承同工作区上一次的 md 交付物」：
+启动表单可勾选「继承同工作区上一次的用户交付摘要」：
 
 - 默认关闭；
-- 只读取同工作区最近一个可读的 md 交付物；
+- 优先读取同工作区最近一个 run 的 `<run_id>.user.md` 用户摘要（约 1–2KB）；
+- 不注入完整内部报告；仅当旧 run 没有用户摘要时，才回退读取截断到 4000 字符的旧报告；
 - 截断后注入 Planner / Worker / Reviewer 的提示词；
 - 不继承完整聊天记录、旧 session 或未写入 md 的推理；
 - 继承来源记录为 `inherited_from_run_id` / `inherited_deliverable_path`。
@@ -404,13 +420,16 @@ Web UI 的「WorkBuddy 模型（Planner / Reviewer）」会读取桌面端
 
 WorkBuddy IPC 有约 640 KB 的单次响应 inline 限制。适配器会：
 
+- 请求体默认携带输出预算 `max_tokens: 2048` 与 `reasoning_effort: low`，
+  从源头限制模型输出和 SSE 响应体积，避免长讨论时生成 >640KB 的响应；
 - 超过 `max_history_chars` 时压缩最旧历史；
 - 上次响应接近限制时，下一次请求自动附加“精简输出”约束；
-- 捕获 `E_PAYLOAD_TOO_LARGE` 后压缩上下文并重试一次；
+- 捕获 `E_PAYLOAD_TOO_LARGE` 后压缩上下文、把 `max_tokens` 收紧到
+  `compact_max_tokens`（默认 1024）、保持 `reasoning_effort: low` 后重试一次；
 - 讨论契约仍然超限时，使用讨论摘要生成降级的 ImplementationContract/AnalysisBrief，
   继续执行；
 - 仍失败时明确报错，不静默丢失；
-- 交付物 md 超过 120,000 字符时拆分到 `<run_id>.parts/part-NN.md`，主文件保留
+- 交付物 md 超过 120,000 字符时拆分到同目录的 `<run_id>.parts/part-NN.md`，主文件保留
   头部和分片链接。
 
 ```powershell
@@ -533,9 +552,9 @@ OAuth state 校验、UI Basic Auth、ACP 并发 prompt、OpenCode v2 多候选�
   Planner 也可能把“读取 README 第一行”误解成“重写 README”。
 - Reviewer 现在会拿到协调器独立采集的 git HEAD/status/diff 快照，但尚未替用户
   执行测试命令或 CI；它仍是“结构化 AI 审查 + 工作区证据”，不是完整质量门禁。
-- 只读任务依赖 OpenCode `plan` + git/文件树快照；非 git 工作区会被判定
-  `verification_unavailable`，不会假装通过。忽略目录（如 `data`、`node_modules`）
-  不在文件树指纹范围内。
+- 只读任务依赖 OpenCode `plan` + 工作区快照；git 仓库使用 git + 文件内容指纹，
+  非 git 工作区自动使用文件内容指纹模式，不会因缺少 `.git` 被判为无法验证。
+  忽略目录（如 `data`、`node_modules`、`.conversation_as`）不在文件树指纹范围内。
 - 继续任务会创建新 run，不会原地重开已失败的 terminal run；若要“同 run 续跑”
   需要进一步放宽状态机，当前不做。父 run 有未确认消息时必须先做消息级恢复/释放，
   不能直接创建子 run 重发；讨论检查点会复用已恢复回复。

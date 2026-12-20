@@ -148,6 +148,7 @@
           <label>OpenCode 工作目录（只检查和修改这里的代码）</label>
           <input id="opencodeDirectory" type="text" placeholder="例如 F:/PyProjects/conversation_AS">
           <div id="directoryHint" class="muted" style="margin-top:6px"></div>
+          <div class="muted" style="margin-top:4px">运行后的内部报告、用户摘要和分片写入该工作区的 .conversation_as/ 目录；未指定工作区时回退到 data/deliverables/。</div>
         </div>
       </div>
       <div class="row" style="grid-template-columns: 1fr">
@@ -161,9 +162,9 @@
         <div>
           <label style="display:flex;align-items:center;gap:8px;text-transform:none">
             <input id="inheritDeliverable" type="checkbox" style="width:auto">
-            继承同工作区上一次的 md 交付物
+            继承同工作区上一次的用户交付摘要
           </label>
-          <div class="muted" style="margin-top:4px">默认关闭；开启后会把上一次交付物作为参考注入本次 Planner/Worker/Reviewer。</div>
+          <div class="muted" style="margin-top:4px">默认关闭；开启后只继承上一次的用户摘要（约 1–2KB，不含完整内部报告）并注入本次 Planner/Worker/Reviewer。</div>
         </div>
       </div>
       <div class="row" style="grid-template-columns: 2fr 1fr 1fr">
@@ -807,13 +808,17 @@ function renderVerification(data) {
     </div>`;
     return;
   }
-  box.innerHTML = `<details class="verify-card">
-    <summary>工作区校验：${esc(label)}（${esc(scan)}；排除：${esc(excludes)}）</summary>
-    <pre>HEAD: ${esc(before.head || "(no commit)")} → ${esc(after.head || "(no commit)")}
+  const details = before.vcs === "filesystem"
+    ? `模式: 非 git 文件指纹
+指纹: ${esc(before.tree_hash || "")} → ${esc(after.tree_hash || "")}`
+    : `HEAD: ${esc(before.head || "(no commit)")} → ${esc(after.head || "(no commit)")}
 status:
 ${esc(before.status || "clean")}
 →
-${esc(after.status || "clean")}</pre>
+${esc(after.status || "clean")}`;
+  box.innerHTML = `<details class="verify-card">
+    <summary>工作区校验：${esc(label)}（${esc(scan)}；排除：${esc(excludes)}）</summary>
+    <pre>${details}</pre>
   </details>`;
 }
 

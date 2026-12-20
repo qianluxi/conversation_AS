@@ -17,8 +17,9 @@ from ..adapters import build_adapters
 from ..adapters.base import AdapterError, AdapterTimeout
 from ..config import AppConfig
 from ..deliverables import (
+    INHERITED_CONTEXT_CHARS,
     deliverable_path,
-    find_latest_deliverable,
+    find_latest_inheritable_deliverable,
     read_deliverable,
     render_deliverable,
 )
@@ -379,7 +380,7 @@ def create_app(config: AppConfig, store: Store,
             directory = str(candidate.resolve())
         external_dirs = [item.strip() for item in payload.external_directory_allow if item.strip()]
         inherited = (
-            find_latest_deliverable(store, directory)
+            find_latest_inheritable_deliverable(store, directory)
             if payload.inherit_deliverable else None
         )
         inherited_run_id = inherited[0].run_id if inherited else None
@@ -650,7 +651,10 @@ def create_app(config: AppConfig, store: Store,
         store.update_run(conversation.run_id, metadata=metadata)
         conversation._refresh()
         inherited_context = (
-            read_deliverable(parent.metadata.get("inherited_deliverable_path"))
+            read_deliverable(
+                parent.metadata.get("inherited_deliverable_path"),
+                limit=INHERITED_CONTEXT_CHARS,
+            )
             if parent.metadata.get("inherited_deliverable_path") else None
         )
 

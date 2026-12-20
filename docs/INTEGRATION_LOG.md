@@ -13,7 +13,7 @@
 | OpenCode | 1.19.0 |
 | WorkBuddy Desktop | 2.165.0 |
 | 模型 | `opencode-go/deepseek-v4.1-flash` |
-| 协调器 | conversation_AS 0.6.x ~ 0.23.0 |
+| 协调器 | conversation_AS 0.6.x ~ 0.27.0 |
 
 ## OpenCode
 
@@ -133,6 +133,20 @@
   动态 Discussant；`/resume`、`/wait`、`/release`、`/abort` 和 CLI `resume`/`release`
   统一使用该逻辑，无法重建原 Discussant 时明确拒绝；讨论检查点引用消息缺失时
   改为 fail-closed，禁止自动重新提交。
+- 0.24.0：交付物改写到用户工程目录 `<workspace>/.conversation_as/`（内部报告、
+  用户摘要与分片），未指定工作区时回退 `data/deliverables/`；`.conversation_as`
+  默认从工作区验证快照排除；旧交付物路径仍可读取和继承。
+- 0.25.0：工作区校验支持非 git 工程：git 不可用或目录不是仓库时自动切换文件内容
+  指纹模式（`vcs=filesystem`），仍可独立判定 `require_code_change` 与只读违规；
+  UI/Reviewer/交付物显示校验模式与指纹；只有缺少工作区或扫描失败才
+  `verification_unavailable`。
+- 0.26.0：继承交付物改为优先读取上一次的 `<run_id>.user.md` 用户摘要（约 1–2KB），
+  不再注入完整内部报告；旧 run 缺少用户摘要时最多回退读取 4000 字符旧报告，降低
+  长 Prompt 触发 WorkBuddy 超长响应的风险。
+- 0.27.0：从源头治理 WorkBuddy IPC `E_PAYLOAD_TOO_LARGE`（response 640KB）：
+  请求默认携带 `max_tokens=2048`、`reasoning_effort=low`；遇到超限自动压缩上下文
+  并把 `max_tokens` 收紧到 `compact_max_tokens=1024` 再重试；配置项可在
+  `workbuddy_ipc` 段覆盖。
 
 ### 官方 OAuth 本地助理 / 云端 ACP
 
