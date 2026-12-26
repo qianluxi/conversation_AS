@@ -87,9 +87,29 @@ REVIEW_CONTRACT = f"""只输出一个 JSON 对象，不要输出 JSON 之外的�
 规则：只有证据充分且确认满足要求时才允许 approved；approved 至少需要一条
 evidence 且 confidence >= {MIN_APPROVAL_CONFIDENCE}；存在 high/critical finding
 时不能 approved；revision_required 必须至少有一条 finding；无法完成审查或缺少
-关键信息时用 blocked。不得输出未定义的字段。"""
+关键信息时用 blocked。不得输出未定义的字段。
+JSON 字符串值内部的双引号必须转义为 \\" 或改用中文引号“”，禁止直接嵌套未转义的英文双引号。"""
 
 _FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_MAX_QUOTE_REPAIRS = 64
+_MAX_REPAIR_CANDIDATES = 64
+
+
+def _decode_repaired_json(candidate: str) -> Any | None:
+    """解析候选文本，并逐个转义字符串值内未转义的英文双引号。"""
+    repaired = candidate.lstrip()
+    for _ in range(_MAX_QUOTE_REPAIRS):
+        try:
+            value, _end = json.JSONDecoder().raw_decode(repaired)
+            return value
+        except json.JSONDecodeError as exc:
+            if not exc.msg.startswith("Expecting ',' delimiter"):
+                return None
+            cut = exc.pos - 1
+            if cut < 0 or repaired[cut] != '"' or (cut > 0 and repaired[cut - 1] == "\\"):
+                return None
+            repaired = repaired[:cut] + "\\" + repaired[cut:]
+    return None
 
 
 def _extract_json(text: str) -> Any:
@@ -115,6 +135,15 @@ def _extract_json(text: str) -> Any:
             return value
         except json.JSONDecodeError:
             continue
+
+    candidates = [stripped]
+    if fenced:
+        candidates.append(fenced.group(1))
+    candidates.extend(text[index:] for index, char in enumerate(text) if char == "{")
+    for candidate in candidates[:_MAX_REPAIR_CANDIDATES]:
+        value = _decode_repaired_json(candidate)
+        if value is not None:
+            return value
     raise ReviewParseError("审查回复中没有可解析的 JSON 对象")
 
 

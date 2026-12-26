@@ -94,3 +94,41 @@ def test_approved_with_high_severity_finding_is_rejected() -> None:
             ' "confidence": 0.95, "findings": ['
             '{"severity": "high", "problem": "严重问题"}]}'
         )
+
+
+def test_unescaped_quotes_in_summary_are_repaired() -> None:
+    text = (
+        '{"decision":"approved","summary":"验证通过，满足用户"改到位"目标。",'
+        '"user_summary":"原实现导致"左右板尾交替"并未生效。",'
+        '"findings":[],"evidence":["npm test 75/75"],"confidence":0.82}'
+    )
+    result = parse_review_result(text)
+    assert result.approved
+    assert '"改到位"' in result.summary
+    assert result.user_summary is not None
+    assert '"左右板尾交替"' in result.user_summary
+
+
+def test_unescaped_quotes_in_nested_finding_are_repaired() -> None:
+    text = (
+        '{"decision":"revision_required","summary":"仍有残留",'
+        '"findings":[{"severity":"medium","problem":"缺少"边界值"测试"}],'
+        '"evidence":["tests 75/75"],"confidence":0.8}'
+    )
+    result = parse_review_result(text)
+    assert result.decision == "revision_required"
+    assert '"边界值"' in result.findings[0].problem
+
+
+def test_structurally_broken_json_is_still_rejected() -> None:
+    with pytest.raises(ReviewParseError):
+        parse_review_result(
+            '{"decision":"approved" "summary":"ok","evidence":["e"],"confidence":0.9}'
+        )
+
+
+def test_repaired_approval_still_requires_evidence() -> None:
+    with pytest.raises(ReviewParseError):
+        parse_review_result(
+            '{"decision":"approved","summary":"满足"要求"","evidence":[],"confidence":0.9}'
+        )
