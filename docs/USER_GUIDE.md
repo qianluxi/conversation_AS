@@ -359,8 +359,13 @@ python -m agentorchestrator --config config.yaml ui
   `reject` 拒绝提问，避免 question 工具长时间等待；
 - 可勾选「必须产生代码改动」并填写「预期交付文件」；协调器会在执行后独立检查，
   不依赖 Planner/Reviewer 自述；
+- 可勾选「要求产品实测验收」：按 `config.yaml` 的 `evaluation` 配置独立运行真实产品命令
+  （例如 capture/visual:diff/bench、无头浏览器 CDP），产物、哈希、退出码和验收维度写入
+  `data/evaluations/<run_id>/round-N/evaluation.json` 与运行详情「产品实测验收」面板；
+  实测未通过会退回 Worker 修订，缺少配置/产物/维度时失败关闭；
 - Planner 不会把实现/新建/修复任务降级成文档复核；Reviewer 会以用户原始目标验收，
-  要求改代码但没有源码改动时会 blocked/revision；
+  要求改代码但没有源码改动时会 blocked/revision；Reviewer 使用独立会话，不能显式选择与
+  Planner 相同的 Agent；有产品实测报告时必须通过并在 `evidence` 引用维度/命令/产物或哈希；
 - 运行中可以「取消运行」，会尝试中止远端 Agent 并把 run 标记为 `cancelled`；
 - 在「待处理 / 隔离消息」中可「继续等待」原任务、「核对恢复」、「中止远端」或
   强制释放；默认不重发、不自动中止远端。
@@ -410,10 +415,14 @@ python -m agentorchestrator --config config.yaml run --goal "审查特征工程�
 流程：
 
 1. `workbuddy` 分析并给出方案；
-2. `opencode` 按方案检查/修改；
-3. `workbuddy` 用结构化 JSON 审查；
-4. `approved` → 完成；`revision_required` → 把 findings 交回 OpenCode；
+2. `opencode` 按方案检查/修改，并按提示词实际运行项目验证命令；
+3. 若配置了 `evaluation.commands`（或要求产品实测证据），协调器独立运行真实产品命令并
+   校验退出码、产物新鲜度与 SHA-256、各验收维度；未通过则带证据回到步骤 2；
+4. `workbuddy` 使用独立 Reviewer 会话做结构化 JSON 审查；配置了实测时 `evidence` 必须
+   引用报告中的维度/命令/产物或哈希，否则协调器拒绝批准；
+5. `approved` → 完成；`revision_required` → 把 findings 交回 OpenCode；
    `blocked` 或结构非法 → 失败；超过最大轮数 → 失败。
+   产品实测不可用/缺配置 → `evaluation_unavailable` 失败关闭。
 
 审查者应返回（协调器强制校验）：
 
@@ -503,8 +512,9 @@ python -m agentorchestrator --config config.yaml events --run-id <id>
 - HTTP 查询请求有独立的 30 秒上限，取消请求默认 8 秒，避免轮询或取消接口绕过总截止时间。
 - `opencode.inactivity_timeout` 默认 0（关闭）。即使开启，也只在没有运行中工具时生效，
   `npm install`、构建、完整测试等长命令不会因暂时无输出被误杀。
-- 执行提示词允许合理的长时间安装/构建/测试，但要求保存输出日志并检查退出码；仍禁止
-  截图、浏览器/GUI 等容易挂起的操作。
+- 执行提示词允许合理的长时间安装/构建/测试，也允许无头浏览器/CDP、smoke/capture/bench
+  等真实产品验证（须限时并清理进程）；仍禁止需要人工交互的 GUI、常驻服务、交互式程序或
+  文件监视器。
 
 处理：
 
@@ -638,7 +648,9 @@ asyncio.run(main())
   双重保护。非 git 工作区使用文件内容指纹模式，仍能检测修改/新增/删除；只有快照
   本身不可用（缺目录、扫描超限等）才以 `verification_unavailable` 失败。
 - 远端 `create_session` 在结果不确定时不会写入消息记录，需要人工确认会话是否创建。
-- Reviewer 已有独立 git 证据，但协调器尚未自动执行测试/CI；完整质量门禁仍是后续工作。
+- Reviewer 已有独立工作区证据与产品实测报告证据门禁；评估器按项目类型检查配置的真实命令
+  与产物契约（退出码、日志、路径、哈希、新鲜度、维度通过），不自动判断图像审美或玩法
+  趣味性，这些仍需项目配置 visual:diff 等阈值检查并保留人工试玩验收。
 
 ---
 

@@ -23,7 +23,7 @@ from ..deliverables import (
     read_deliverable,
     render_deliverable,
 )
-from ..orchestrator.engine import Conversation, run_collaboration
+from ..orchestrator.engine import Conversation, resolve_reviewer, run_collaboration
 from ..messaging.schema import RunPhase, RunStatus
 from ..permissions import PermissionBroker, QuestionBroker
 from ..runtime import (
@@ -60,6 +60,7 @@ class StartRunRequest(BaseModel):
     max_discussion_rounds: int = Field(default=5, ge=1, le=10)
     require_code_change: bool = False
     expected_files: list[str] = Field(default_factory=list)
+    require_product_evidence: bool = False
     autonomy_profile: Literal["supervised", "workspace", "full"] = "workspace"
     question_policy: Literal["recommended", "ask", "reject"] = "recommended"
     analysis_only: bool | None = None
@@ -367,7 +368,13 @@ def create_app(config: AppConfig, store: Store,
             raise HTTPException(400, "最少审查轮数不能大于最大修订轮数")
         if payload.min_discussion_rounds > payload.max_discussion_rounds:
             raise HTTPException(400, "最少讨论轮数不能大于最多讨论轮数")
-        names = {payload.planner, payload.worker, payload.reviewer or payload.planner}
+        try:
+            reviewer_name = resolve_reviewer(
+                cfg.agents.keys(), payload.planner, payload.worker, payload.reviewer,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        names = {payload.planner, payload.worker, reviewer_name}
         missing = [name for name in names if name not in cfg.agents]
         if missing:
             raise HTTPException(400, f"未配置 agent: {', '.join(missing)}")
@@ -396,6 +403,7 @@ def create_app(config: AppConfig, store: Store,
         requirements = {
             "require_code_change": payload.require_code_change,
             "expected_files": [item.strip() for item in payload.expected_files if item.strip()],
+            "require_product_evidence": payload.require_product_evidence,
         }
         analysis_only = payload.analysis_only
         if analysis_only is None:
@@ -437,6 +445,8 @@ def create_app(config: AppConfig, store: Store,
             "inherit_deliverable": payload.inherit_deliverable,
             "inherited_from_run_id": inherited_run_id,
             "inherited_deliverable_path": inherited_path,
+            "reviewer": reviewer_name,
+            "reviewer_independent_from_planner": reviewer_name != payload.planner,
             "discussion": discussion_enabled,
             "discussant": discussant,
             "min_discussion_rounds": payload.min_discussion_rounds,
@@ -458,7 +468,8 @@ def create_app(config: AppConfig, store: Store,
                 handle.result = await run_collaboration(
                     conversation,
                     planner=payload.planner, worker=payload.worker,
-                    reviewer=payload.reviewer, max_rounds=payload.max_rounds,
+                    reviewer=reviewer_name if reviewer_name != payload.planner else None,
+                    max_rounds=payload.max_rounds,
                     min_rounds=payload.min_rounds,
                     goal=payload.goal, timeout=payload.timeout,
                     workspace=directory,
@@ -472,6 +483,7 @@ def create_app(config: AppConfig, store: Store,
                     max_discussion_rounds=payload.max_discussion_rounds,
                     requirements=requirements,
                     analysis_only=bool(analysis_only),
+                    evaluation=cfg.evaluation,
                 )
             except Exception as exc:  # noqa: BLE001 - 记录到 UI
                 handle.error = f"{type(exc).__name__}: {exc}"
@@ -528,9 +540,17 @@ def create_app(config: AppConfig, store: Store,
                      or workflow.get("workspace"))
         planner = workflow.get("planner") or parent.metadata.get("planner")
         worker = workflow.get("worker") or parent.metadata.get("worker")
-        reviewer = workflow.get("reviewer") or parent.metadata.get("reviewer")
+        requested_reviewer = workflow.get("reviewer") or parent.metadata.get("reviewer")
         if not planner or not worker:
-            raise HTTPException(409, "父 run 缺少 planner/worker 信息，无法继续")
+            raise HTTPException(409, "旧 run 缺少 planner/worker 信息，无法继续")
+        if requested_reviewer == planner:
+            requested_reviewer = None
+        try:
+            reviewer = resolve_reviewer(
+                cfg.agents.keys(), planner, worker, requested_reviewer,
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         adapters = build_adapters(cfg)
         model_spec = parent.metadata.get("opencode_model")
         agent_name = parent.metadata.get("opencode_agent")
@@ -606,6 +626,7 @@ def create_app(config: AppConfig, store: Store,
             "parent_run_id": run_id,
             "goal": goal,
             "workspace": workspace,
+            "reviewer": reviewer,
             "stage": stage,
         })
         if options.instruction:
@@ -633,6 +654,8 @@ def create_app(config: AppConfig, store: Store,
             "inherit_deliverable": bool(parent.metadata.get("inherit_deliverable")),
             "inherited_from_run_id": parent.metadata.get("inherited_from_run_id"),
             "inherited_deliverable_path": parent.metadata.get("inherited_deliverable_path"),
+            "reviewer": reviewer,
+            "reviewer_independent_from_planner": reviewer != planner,
             "discussion": discussion_enabled,
             "discussant": discussant,
             "min_discussion_rounds": min_discussion,
@@ -666,7 +689,8 @@ def create_app(config: AppConfig, store: Store,
             try:
                 handle.result = await run_collaboration(
                     conversation,
-                    planner=planner, worker=worker, reviewer=reviewer,
+                    planner=planner, worker=worker,
+                    reviewer=reviewer if reviewer != planner else None,
                     max_rounds=max_rounds, min_rounds=min_rounds,
                     goal=goal, timeout=timeout,
                     workspace=workspace, read_only=read_only,
@@ -679,6 +703,7 @@ def create_app(config: AppConfig, store: Store,
                     max_discussion_rounds=max_discussion,
                     requirements=requirements,
                     analysis_only=bool(analysis_only),
+                    evaluation=cfg.evaluation,
                 )
             except Exception as exc:  # noqa: BLE001
                 handle.error = f"{type(exc).__name__}: {exc}"

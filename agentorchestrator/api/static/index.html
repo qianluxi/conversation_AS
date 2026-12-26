@@ -143,6 +143,7 @@
         <div><label>Worker</label><select id="worker"></select></div>
         <div><label>Reviewer</label><select id="reviewer"></select></div>
       </div>
+      <div class="muted" style="margin-top:-4px;margin-bottom:8px">Reviewer 使用独立审查会话且不能与 Planner 相同；建议配置第三个独立 Agent，仅两个 Agent 时自动隔离 Reviewer 会话并使用产品实测证据。</div>
       <div class="row" style="grid-template-columns: 1fr">
         <div>
           <label>OpenCode 工作目录（只检查和修改这里的代码）</label>
@@ -189,6 +190,15 @@
           <label>预期交付文件（每行一个，可留空）</label>
           <input id="expectedFiles" type="text" placeholder="例如 docs/track-plan.md, tracks.mjs">
         </div>
+      </div>
+      <div class="row" style="grid-template-columns: 1fr 1fr">
+        <div>
+          <label style="display:flex;align-items:center;gap:8px;text-transform:none">
+            <input id="requireProductEvidence" type="checkbox" style="width:auto">
+            要求产品实测验收（协调器独立运行）
+          </label>
+        </div>
+        <div class="muted" style="align-self:end">按 config.yaml 的 evaluation.commands 实际运行产品并采集截图/轨迹/性能产物；未配置命令时失败关闭。游戏/网页任务建议开启。</div>
       </div>
       <div class="row" style="grid-template-columns: 1fr 1fr">
         <div>
@@ -269,6 +279,7 @@
       <div id="questions"></div>
       <div id="discussionPanel"></div>
       <div id="verification"></div>
+      <div id="evaluation"></div>
       <div id="finalOutput"></div>
       <div id="review"></div>
       <div class="tabs">
@@ -332,13 +343,21 @@ function setError(text) { $("startError").textContent = text || ""; }
 async function loadAgents() {
   const agents = await api("/api/agents");
   const options = agents.map(a => `<option value="${esc(a.name)}">${esc(a.name)} · ${esc(a.type)}</option>`).join("");
-  for (const id of ["planner", "worker"]) $(id).innerHTML = options;
-  $("reviewer").innerHTML = `<option value="">（同 Planner）</option>` + options;
+  for (const id of ["planner", "worker", "reviewer"]) $(id).innerHTML = options;
   const names = agents.map(a => a.name);
   if (names.includes("workbuddy")) $("planner").value = "workbuddy";
   else if (names.length) $("planner").value = names[0];
   if (names.includes("opencode")) $("worker").value = "opencode";
   else if (names.length > 1) $("worker").value = names[1];
+  const pickReviewer = () => {
+    const planner = $("planner").value;
+    if ($("reviewer").value && $("reviewer").value !== planner) return;
+    const candidate = names.find(name => name !== planner && name !== $("worker").value)
+      || names.find(name => name !== planner);
+    if (candidate) $("reviewer").value = candidate;
+  };
+  pickReviewer();
+  $("planner").addEventListener("change", pickReviewer);
 }
 
 async function loadModels() {
@@ -466,6 +485,7 @@ async function startRun() {
   localStorage.setItem("minDiscussion", $("minDiscussion").value || "2");
   localStorage.setItem("maxDiscussion", $("maxDiscussion").value || "5");
   localStorage.setItem("requireCodeChange", $("requireCodeChange").checked ? "1" : "0");
+  localStorage.setItem("requireProductEvidence", $("requireProductEvidence").checked ? "1" : "0");
   localStorage.setItem("expectedFiles", $("expectedFiles").value.trim());
   localStorage.setItem("autonomyProfile", $("autonomyProfile").value || "workspace");
   localStorage.setItem("questionPolicy", $("questionPolicy").value || "recommended");
@@ -491,6 +511,7 @@ async function startRun() {
       max_discussion_rounds: maxDiscussion,
       require_code_change: $("requireCodeChange").checked,
       expected_files: parseExpectedFiles(),
+      require_product_evidence: $("requireProductEvidence").checked,
       autonomy_profile: $("autonomyProfile").value || "workspace",
       question_policy: $("questionPolicy").value || "recommended",
       min_rounds: minRounds,
@@ -574,6 +595,7 @@ function renderRun(data) {
   renderQuestions(data.questions || []);
   renderDiscussion(data);
   renderVerification(data);
+  renderEvaluation(data);
   renderFinalOutput(data);
   renderSteps(data.steps || []);
   renderMessages(data.messages || []);
@@ -822,6 +844,34 @@ ${esc(after.status || "clean")}`;
   </details>`;
 }
 
+function renderEvaluation(data) {
+  const box = $("evaluation");
+  const workflow = data.workflow || {};
+  const report = workflow.evaluation || (data.result && data.result.evaluation);
+  if (!report || !report.active) { box.innerHTML = ""; return; }
+  const statusLabel = report.passed ? "通过" : (report.status === "unavailable" ? "不可用" : "未通过");
+  const criteria = (report.criteria || []).map(item => `<li>
+    ${badge(item.passed ? "PASS" : "FAIL", item.passed ? "b-pass" : "b-fail")}
+    <code>${esc(item.id)}</code> ${esc(item.label)} — ${esc(item.detail || "")}
+    ${(item.artifacts || []).map(artifact =>
+      `<div class="muted" style="word-break:break-all">产物：${esc(artifact.path)} · sha256 ${esc((artifact.sha256 || "").slice(0, 16))}…</div>`
+    ).join("")}
+  </li>`).join("");
+  const commands = (report.commands || []).map(item => `<li>
+    <code>${esc(item.id)}</code> exit=${esc(item.exit_code ?? "-")}
+    timed_out=${esc(item.timed_out)} ${esc(item.duration_seconds)}s
+    ${item.passed ? "PASS" : "FAIL"}
+    ${item.error ? `— ${esc(item.error)}` : ""}
+  </li>`).join("");
+  box.innerHTML = `<details class="verify-card" open>
+    <summary>产品实测验收：${esc(report.profile_label || report.project_type || "")} · ${esc(statusLabel)}</summary>
+    <div class="muted" style="margin:8px 0">${esc(report.summary || "")}</div>
+    ${report.manifest_path ? `<div class="muted" style="word-break:break-all">报告：${esc(report.manifest_path)}</div>` : ""}
+    ${criteria ? `<div class="muted" style="margin-top:8px">验收维度</div><ul>${criteria}</ul>` : ""}
+    ${commands ? `<div class="muted" style="margin-top:8px">实测命令</div><ul>${commands}</ul>` : ""}
+  </details>`;
+}
+
 function renderFinalOutput(data) {
   currentFinalOutput = data.user_summary || data.final_output || "";
   const box = $("finalOutput");
@@ -1059,6 +1109,7 @@ async function boot() {
   $("minDiscussion").value = Math.max(1, savedMinDiscussion);
   $("maxDiscussion").value = Math.max(1, savedMaxDiscussion);
   $("requireCodeChange").checked = localStorage.getItem("requireCodeChange") === "1";
+  $("requireProductEvidence").checked = localStorage.getItem("requireProductEvidence") === "1";
   $("expectedFiles").value = localStorage.getItem("expectedFiles") || "";
   $("autonomyProfile").value = localStorage.getItem("autonomyProfile") || "workspace";
   $("questionPolicy").value = localStorage.getItem("questionPolicy") || "recommended";

@@ -239,6 +239,34 @@ def render_deliverable(store: Any, run_id: str) -> Path:
         "",
     ]
 
+    evaluation = workflow.get("evaluation") or {}
+    if isinstance(evaluation, dict) and evaluation.get("active"):
+        eval_lines = [
+            f"- 项目评估器：{evaluation.get('profile_label') or evaluation.get('project_type') or ''}",
+            f"- 状态：`{evaluation.get('status')}`；通过：`{evaluation.get('passed')}`",
+            f"- 摘要：{evaluation.get('summary') or ''}",
+        ]
+        if evaluation.get("manifest_path"):
+            eval_lines.append(f"- 报告清单：`{evaluation.get('manifest_path')}`")
+        for criterion in evaluation.get("criteria") or []:
+            mark = "PASS" if criterion.get("passed") else "FAIL"
+            eval_lines.append(
+                f"- [{mark}] {criterion.get('id')}（{criterion.get('label')}）："
+                f"{criterion.get('detail') or ''}"
+            )
+        for command in evaluation.get("commands") or []:
+            eval_lines.append(
+                f"- 命令 `{command.get('id')}`：exit={command.get('exit_code')}，"
+                f"timed_out={command.get('timed_out')}，"
+                f"passed={command.get('passed')}，{command.get('duration_seconds')}s"
+            )
+        for artifact in evaluation.get("artifacts") or []:
+            eval_lines.append(
+                f"- 产物：`{artifact.get('path')}`，sha256=`{artifact.get('sha256')}`，"
+                f"fresh={artifact.get('fresh')}"
+            )
+        lines += ["## 产品实测验收（协调器独立执行）", "", "\n".join(eval_lines), ""]
+
     path = deliverable_path(store, run_id, workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(lines)

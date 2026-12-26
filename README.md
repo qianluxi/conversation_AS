@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.33.1`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.34.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -213,6 +213,37 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 「必须产生代码改动」：要求实现时，工作区快照未变化则直接失败；
 - 「预期交付文件」：每行一个相对/绝对路径，执行后必须存在；
 - 交付物 md 仍会生成，但它是运行报告，不等同于业务产物。
+
+### 3.4 产品实测评估器与证据审查（P0）
+
+流程升级为：`计划/讨论 → Worker 修改 → 协调器独立实测 → 未通过回到 Worker → 独立 Reviewer 证据审查 → 通过`。
+
+- 配置 `evaluation.commands` 后，每轮 Worker 完成后协调器会在工作区**直接执行真实产品命令**
+  （不经过 Agent、不解析 shell），支持 `capture` / `visual:diff` / `bench` / 无头浏览器 CDP /
+  输入回放等；命令参数可使用 `{workspace}`、`{artifact_dir}`、`{run_id}`、`{round}`、`{python}`。
+- 内置项目评估器（`evaluation.project_type`）：`auto / generic / game / web / data / quant / writing`。
+  例如 `game` 必须覆盖 `runtime_stability、visual_quality、interaction_flow、performance、gameplay_flow`；
+  `web` 覆盖运行、视觉、交互、可访问性/响应式与性能；`auto` 会根据依赖和脚本探测项目类型。
+- 每条命令记录退出码、stdout/stderr 日志、耗时、超时；每个产物记录绝对路径、文件大小、
+  SHA-256 与是否**本次运行新生成**（过期基线截图不能冒充实测产物）；验收维度必须同时有
+  通过的实测命令与本轮产物，缺一项即失败。完整报告写入
+  `data/evaluations/<run_id>/round-N/evaluation.json`（可用 `evaluation.artifact_dir` 覆盖）。
+- **失败关闭**：配置了命令但缺少某个必需维度的命令/工作区不可用/报告无法写入 → 直接以
+  `evaluation_unavailable` 失败；实测命令失败或产物缺失 → 通过 `REVISION_REQUIRED` 把失败维度、
+  命令退出码、日志与产物要求反馈给 Worker 重做多轮；达到最大轮数仍失败 → `evaluation_failed`。
+  未配置命令时若请求或界面勾选 `require_product_evidence`，同样失败关闭而不是跳过验收。
+- Reviewer 使用**独立 Reviewer 会话**（不复用 Planner/Worker 上下文），禁止显式指定
+  `Reviewer == Planner`；自动选择优先第三个独立 Agent，仅有两个 Agent 时回退到 Planner 的模型配置
+  但建立隔离的 `:reviewer` 会话。Reviewer 会收到协调器实测报告；`approved` 的 `evidence` 必须
+  引用报告中的验收维度 ID、命令 ID、产物路径或哈希，否则协调器拒绝批准
+  （`review_evidence_uncited`），不能把“测试通过/代码变了”当作产品通过。
+- 界面新增「要求产品实测验收」勾选与「产品实测验收」证据面板；`/api/runs` 接收
+  `require_product_evidence`，CLI `run --require-product-evidence` 使用同一失败关闭语义。
+- 计划、讨论与 Worker 提示词已允许并鼓励用项目已有 smoke/capture/visual:diff/bench 或无头
+  浏览器/CDP 获取截图、输入轨迹、控制台与性能证据；仍禁止打开需要人工交互的长驻 GUI 或
+  留下未清理的服务。讨论阶段新增产品体验/宏观设计质疑与真实运行验收要求，避免只做局部优化。
+- 配置示例见 `config.example.yaml` 的 `evaluation` 段；项目没有产品命令时保留 `commands: []`
+  即不启用产品实测门禁，但 Planner/Reviewer 仍会收到对应项目类型的验收维度指引。
 
 讨论记录保存在 workflow 和消息中，每轮 A/B 节点都有持久化检查点；运行详情
 「双 Agent 讨论」卡片按状态显示进行中/已收敛/未收敛已阻断/异常终止，并展示当前
@@ -543,13 +574,14 @@ agentorchestrator/
 ├── storage/database.py  # SQLite（WAL、迁移兼容、事务化完成）
 ├── orchestrator/engine.py
 ├── review.py            # 结构化审查协议
+├── evaluation.py        # 项目类型评估器、真实命令实测、产物哈希与证据报告
 ├── auth.py              # WorkBuddy OAuth 2.1
 ├── sse.py
 ├── config.py
 └── cli.py
 docs/USER_GUIDE.md
 docs/WORKBUDDY_IPC.md
-tests/                   # 123 项：单元 + fake server + 故障注入 + API/UI
+tests/                   # 单元 + 产品实测门禁 + fake server + 故障注入 + API/UI
 ```
 
 ## 继续上次任务（工作流检查点）
@@ -574,6 +606,8 @@ python -m pytest
 ```
 
 测试不需要真实凭据，覆盖：结构化审查拒批（缺 evidence/低置信度/高危 finding）、
+产品实测评估器（真实命令/失败/超时/缺失或过期产物/失败关闭/产物哈希与清单）、
+实测失败回到 Worker 修订、Reviewer 独立会话与证据引用门禁、产品讨论/视觉实测提示词、
 权限误分类（`spreadsheet.write`、`thread.create`）、超时后隔离与恢复、
 UNKNOWN 不重发、完成事务回滚、终态不可逆、跨 run dedupe/release 隔离、
 OAuth state 校验、UI Basic Auth、ACP 并发 prompt、OpenCode v2 多候选恢复等。
@@ -582,8 +616,11 @@ OAuth state 校验、UI Basic Auth、ACP 并发 prompt、OpenCode v2 多候选�
 
 - Planner/Reviewer（WorkBuddy）没有文件系统访问能力，可能误判仓库现状；
   Planner 也可能把“读取 README 第一行”误解成“重写 README”。
-- Reviewer 现在会拿到协调器独立采集的 git HEAD/status/diff 快照，但尚未替用户
-  执行测试命令或 CI；它仍是“结构化 AI 审查 + 工作区证据”，不是完整质量门禁。
+- Reviewer 会拿到协调器独立采集的 git HEAD/status/diff 快照和产品实测评估报告（退出码、
+  日志、产物路径/SHA-256/新鲜度、验收维度通过状态），并由协调器强制校验引用与通过状态；
+  但评估器只验证配置的真实命令与产物契约，不能自动判断截图的审美质量或“是否好玩”。
+  游戏/UI 项目应配置 `visual:diff`、`capture`、`bench` 等阈值检查作为 `evaluation.commands`，
+  并保留人工试玩验收；未配置实测命令的任务不会自动获得产品实测证据。
 - 只读任务依赖 OpenCode `plan` + 工作区快照；git 仓库使用 git + 文件内容指纹，
   非 git 工作区自动使用文件内容指纹模式，不会因缺少 `.git` 被判为无法验证。
   忽略目录（如 `data`、`node_modules`、`.conversation_as`）不在文件树指纹范围内。
@@ -595,8 +632,9 @@ OAuth state 校验、UI Basic Auth、ACP 并发 prompt、OpenCode v2 多候选�
   用户明确选择「中止远端」时才调用远端 abort。
 - OpenCode 等待分为总超时（默认 3600s）、HTTP 请求上限（默认 30s）、可选中止上限
   （默认 8s）和可选无活动检测（默认关闭）。有运行中工具时不会触发无活动检测；长
-  命令可正常执行。执行提示词允许合理的安装/构建/测试命令，只禁止截图、浏览器/GUI
-  等易挂起操作，并要求保存日志、检查退出码。
+  命令可正常执行。Worker 提示词允许在合理限时内运行构建/测试、smoke/capture/bench 与
+  无头浏览器/CDP 采集截图/复盘证据，并要求保存日志、检查退出码与清理进程；只禁止打开
+  需要人工交互的 GUI、常驻服务、交互式程序或文件监视器。
 
 ## 后续（阶段三）
 

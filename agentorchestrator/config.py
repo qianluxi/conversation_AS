@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, Union
 import yaml
 from pydantic import BaseModel, Field
 
+from .evaluation import EvaluationSettings
 from .verification import DEFAULT_EXCLUDE_DIRS
 
 
@@ -284,6 +285,7 @@ class AppConfig(BaseModel):
     agents: dict[str, AgentSettings] = Field(default_factory=dict)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     verification: VerificationSettings = Field(default_factory=VerificationSettings)
+    evaluation: EvaluationSettings = Field(default_factory=EvaluationSettings)
     log_level: str = "INFO"
 
     def agent(self, name: str) -> AgentSettings:

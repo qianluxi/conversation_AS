@@ -15,7 +15,12 @@ from .adapters.mock import MockAdapter
 from .auth import WorkBuddyAuth
 from .config import AppConfig, MockSettings, load_config
 from .deliverables import render_deliverable
-from .orchestrator.engine import Conversation, format_transcript, run_collaboration
+from .orchestrator.engine import (
+    Conversation,
+    format_transcript,
+    resolve_reviewer,
+    run_collaboration,
+)
 from .runtime import build_run_adapters
 from .storage.database import Store
 
@@ -122,6 +127,16 @@ async def _cmd_run(_config: AppConfig, adapters: dict[str, AgentAdapter],
     if missing:
         print(f"未知 agent: {', '.join(missing)}", file=sys.stderr)
         return 2
+    try:
+        reviewer = resolve_reviewer(
+            adapters.keys(), args.planner, args.worker, args.reviewer,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    requirements = {
+        "require_product_evidence": bool(getattr(args, "require_product_evidence", False)),
+    }
     conversation = Conversation(store, adapters, goal=args.goal)
     workspace = None
     read_only = False
@@ -135,10 +150,12 @@ async def _cmd_run(_config: AppConfig, adapters: dict[str, AgentAdapter],
     try:
         result = await run_collaboration(
             conversation, planner=args.planner, worker=args.worker,
-            reviewer=args.reviewer, max_rounds=args.max_rounds,
+            reviewer=reviewer if reviewer != args.planner else None,
+            max_rounds=args.max_rounds,
             goal=args.goal, timeout=args.timeout, workspace=workspace,
             read_only=read_only, verification_excludes=_config.verification.exclude_dirs,
             verification_limits=_config.verification.model_dump(exclude={"exclude_dirs"}),
+            requirements=requirements, evaluation=_config.evaluation,
         )
         print(f"\nrun_id = {result['run_id']}")
         print(f"approved = {result['approved']}  rounds = {result['rounds']}")
@@ -285,13 +302,14 @@ async def _cmd_demo(args: argparse.Namespace) -> int:
     adapters: dict[str, AgentAdapter] = {
         "workbuddy": MockAdapter("workbuddy", MockSettings(role="planner")),
         "opencode": MockAdapter("opencode", MockSettings(role="worker")),
+        "reviewer": MockAdapter("reviewer", MockSettings(role="reviewer")),
     }
     conversation = Conversation(store, adapters, goal=args.goal)
     print(f"demo run_id = {conversation.run_id}（使用 MockAdapter，不需要任何凭据）")
     try:
         result = await run_collaboration(
             conversation, planner="workbuddy", worker="opencode",
-            max_rounds=args.max_rounds, goal=args.goal,
+            reviewer="reviewer", max_rounds=args.max_rounds, goal=args.goal,
         )
         print(f"approved = {result['approved']}  rounds = {result['rounds']}")
         print("\n--- transcript ---")
@@ -382,7 +400,10 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--goal", required=True)
     run.add_argument("--planner", default="workbuddy")
     run.add_argument("--worker", default="opencode")
-    run.add_argument("--reviewer", default=None)
+    run.add_argument("--reviewer", default=None,
+                     help="独立 Reviewer agent（不能与 Planner 相同、未指定时自动选择独立 Agent）")
+    run.add_argument("--require-product-evidence", action="store_true",
+                     help="强制要求 evaluation.commands 产出产品实测证据，否则失败关闭")
     run.add_argument("--max-rounds", type=int, default=2)
     run.add_argument("--timeout", type=float, default=None)
 

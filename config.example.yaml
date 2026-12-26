@@ -123,4 +123,34 @@ verification:
   max_file_bytes: 67108864
   scan_timeout: 30
 
+# 产品实测评估器（P0）：配置 commands 后，Worker 每轮完成后协调器会在工作区独立运行
+# 这些真实产品命令（不经过 Agent），把退出码、输出日志、产物路径与 SHA-256 写入
+# data/evaluations/<run_id>/round-N/evaluation.json；未通过会把失败维度反馈给 Worker 重做。
+# 命令来自可信配置，不解析 shell；可用占位符 {workspace} {artifact_dir} {run_id} {round}。
+# project_type 可选 auto/generic/game/web/data/quant/writing；auto 会按工作区依赖和脚本探测。
+evaluation:
+  enabled: true
+  project_type: auto
+  artifact_dir: data/evaluations
+  require_fresh_artifacts: true
+  max_log_chars: 12000
+  max_artifacts: 200
+  commands: []
+  # 游戏/3D 示例（按项目实际脚本替换；game 评估器要求覆盖五项验收维度）：
+  # commands:
+  #   - id: runtime
+  #     label: 实际运行冒烟
+  #     command: [npm, run, smoke:high]
+  #     criteria: [runtime_stability]
+  #   - id: capture
+  #     label: 采集实际画面与回放
+  #     command: [node, scripts/capture.mjs, --quality=med, --out={artifact_dir}/capture]
+  #     criteria: [visual_quality, interaction_flow, gameplay_flow]
+  #     artifacts: ["{artifact_dir}/capture/*.png", "{artifact_dir}/capture/capture.json"]
+  #   - id: bench
+  #     label: 帧时间与负载
+  #     command: [node, scripts/bench.mjs, --quality=med]
+  #     criteria: [performance]
+  #     artifacts: ["baselines/med/bench.json"]
+
 log_level: INFO

@@ -30,8 +30,9 @@ class MockAdapter(AgentAdapter):
         return session_id
 
     def _compose(self, text: str) -> str:
-        if self.role in ("planner", "reviewer"):
-            if "你是审查者" in text or "【执行结果】" in text:
+        is_review_prompt = "你是审查者" in text or "独立质量审查者" in text
+        if self.role in ("planner", "reviewer") or is_review_prompt:
+            if is_review_prompt:
                 result = text.split("【执行结果】")[-1]
                 approved = "APPROVED" in result.upper() or "执行完成" in result
                 payload = {
