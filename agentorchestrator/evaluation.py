@@ -4,7 +4,10 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shlex
+import signal
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -475,6 +478,16 @@ def _has_glob(pattern: str) -> bool:
 def _resolve_artifact_paths(pattern: str, workspace: Path, out_dir: Path) -> list[Path]:
     import glob
 
+    workspace_root = workspace.resolve()
+    out_root = out_dir.resolve()
+
+    def _allowed(path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        return resolved.is_relative_to(workspace_root) or resolved.is_relative_to(out_root)
+
     candidates: list[Path] = []
     expanded = Path(pattern).expanduser()
     if expanded.is_absolute():
@@ -493,7 +506,7 @@ def _resolve_artifact_paths(pattern: str, workspace: Path, out_dir: Path) -> lis
     seen: set[str] = set()
     for path in candidates:
         try:
-            if not path.is_file():
+            if not path.is_file() or not _allowed(path):
                 continue
             resolved = str(path.resolve())
         except OSError:
@@ -545,6 +558,51 @@ def _trim(text: str, limit: int) -> str:
     return text[: limit // 2] + "\n…（已截断）…\n" + text[-(limit // 2):]
 
 
+async def _terminate_process_tree(process: asyncio.subprocess.Process) -> None:
+    """终止整棵子进程树（POSIX 进程组 / Windows taskkill /T）。"""
+    if process.returncode is not None:
+        return
+    if os.name == "nt":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/T", "/F", "/PID", str(process.pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+
+
+async def _collect_killed_output(
+    process: asyncio.subprocess.Process,
+) -> tuple[bytes, bytes]:
+    try:
+        return await asyncio.wait_for(process.communicate(), timeout=5)
+    except (asyncio.TimeoutError, ValueError):
+        return b"", b""
+
+
 async def _execute_command(
     command: EvaluationCommandSettings,
     *,
@@ -590,28 +648,31 @@ async def _execute_command(
             EVAL_RUN_ID=mapping["run_id"],
             EVAL_ROUND=str(round_no),
         )
+        exec_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            exec_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            exec_kwargs["start_new_session"] = True
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **exec_kwargs,
         )
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 process.communicate(), timeout=command.timeout,
             )
         except asyncio.CancelledError:
-            process.kill()
-            await process.wait()
+            await _terminate_process_tree(process)
+            await _collect_killed_output(process)
             raise
         except asyncio.TimeoutError:
             timed_out = True
-            process.kill()
-            try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=5)
-            except asyncio.TimeoutError:
-                stdout_bytes, stderr_bytes = b"", b""
+            await _terminate_process_tree(process)
+            stdout_bytes, stderr_bytes = await _collect_killed_output(process)
             error = f"命令超时（{command.timeout}s）"
         exit_code = process.returncode
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
@@ -1034,10 +1095,64 @@ def evaluation_prompt(report: ProductEvaluationResult | dict[str, Any] | None) -
     return "\n".join(lines) + "\n"
 
 
+def _citation_dict(item: Any) -> dict[str, Any] | None:
+    if isinstance(item, dict):
+        return item
+    if hasattr(item, "model_dump"):
+        value = item.model_dump(mode="json")
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def _citation_valid(citation: dict[str, Any], report: ProductEvaluationResult) -> bool:
+    kind = str(citation.get("type") or "").strip().lower()
+    ident = citation.get("id")
+    path = citation.get("path")
+    sha_prefix = citation.get("sha256_prefix")
+    passed = citation.get("passed")
+    if kind == "criterion":
+        if not ident:
+            return False
+        match = next((item for item in report.criteria if item.id == str(ident)), None)
+        if match is None or not match.passed:
+            return False
+        return passed is None or passed is True
+    if kind == "command":
+        if not ident:
+            return False
+        match = next((item for item in report.commands if item.id == str(ident)), None)
+        if match is None or not match.passed:
+            return False
+        return passed is None or passed is True
+    if kind == "artifact":
+        if not path and not sha_prefix:
+            return False
+        for artifact in report.artifacts:
+            path_ok = path is None or str(path) == artifact.path
+            prefix_text = str(sha_prefix) if sha_prefix is not None else ""
+            if path_ok and (sha_prefix is None or (
+                len(prefix_text) >= 12 and artifact.sha256.startswith(prefix_text)
+            )):
+                return passed is None or passed is True
+        return False
+    return False
+
+
+def _strict_id_with_state(evidence_text: str, ident: str) -> bool:
+    token = re.escape(ident)
+    boundary = r"(?<![A-Za-z0-9_.-])" + token + r"(?![A-Za-z0-9_.-])"
+    patterns = (
+        rf"\[PASS\]\s*{token}(?![A-Za-z0-9_.-])",
+        rf"{boundary}[^\n]{{0,200}}\b(?:PASS|passed\s*=\s*True|passed=True)\b",
+        rf"\b(?:criterion|command):{token}(?![A-Za-z0-9_.-])[^\n]{{0,200}}\bPASS\b",
+    )
+    return any(re.search(pattern, evidence_text, re.IGNORECASE) for pattern in patterns)
+
+
 def review_cites_evaluation(
-    evidence: list[str], report: ProductEvaluationResult | dict[str, Any] | None,
+    evidence: Any, report: ProductEvaluationResult | dict[str, Any] | None,
 ) -> bool:
-    """Reviewer attribution 的最低机械校验：evidence 必须引用某项实测维度、命令、产物或清单。"""
+    """严格校验 Reviewer 证据引用：结构化 citations 逐项匹配；旧格式仅接受哈希/清单/带状态 ID。"""
     if not report:
         return True
     if isinstance(report, dict):
@@ -1045,19 +1160,28 @@ def review_cites_evaluation(
             report = ProductEvaluationResult.model_validate(report)
         except Exception:  # noqa: BLE001
             return False
-    haystack = "\n".join(str(item) for item in evidence).lower()
-    tokens: set[str] = set()
-    for criterion in report.criteria:
-        tokens.add(criterion.id)
-        tokens.add(criterion.label)
+    if hasattr(evidence, "evidence"):
+        evidence_items = list(getattr(evidence, "evidence") or [])
+        citations = list(getattr(evidence, "citations", []) or [])
+    else:
+        evidence_items = list(evidence or [])
+        citations = []
+    if citations:
+        parsed = [_citation_dict(item) for item in citations]
+        if any(item is None for item in parsed):
+            return False
+        return all(_citation_valid(item, report) for item in parsed if item is not None)
+
+    haystack = "\n".join(str(item) for item in evidence_items)
     for command in report.commands:
-        tokens.add(command.id)
+        if command.passed and _strict_id_with_state(haystack, command.id):
+            return True
+    for criterion in report.criteria:
+        if criterion.passed and _strict_id_with_state(haystack, criterion.id):
+            return True
     for artifact in report.artifacts:
-        tokens.add(artifact.path)
-        tokens.add(_basename(artifact.path))
-        tokens.add(artifact.sha256[:8])
-        tokens.add(artifact.sha256[:12])
-    if report.manifest_path:
-        tokens.add(report.manifest_path)
-        tokens.add(_basename(report.manifest_path))
-    return any(token and token.lower() in haystack for token in tokens)
+        if artifact.sha256[:12] in haystack:
+            return True
+    if report.manifest_path and _basename(report.manifest_path) in haystack:
+        return True
+    return False

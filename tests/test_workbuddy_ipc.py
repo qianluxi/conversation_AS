@@ -606,7 +606,6 @@ def test_ipc_falls_back_to_acp_after_all_payload_retries() -> None:
 
 
 def test_ipc_falls_back_to_real_acp_and_pins_follow_up_messages() -> None:
-    import base64
 
     class FakeWbipcError(Exception):
         def __init__(self, code: str, message: str) -> None:

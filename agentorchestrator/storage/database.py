@@ -97,6 +97,19 @@ CREATE TABLE IF NOT EXISTS run_events (
     UNIQUE (run_id, seq)
 );
 
+CREATE TABLE IF NOT EXISTS pending_requests (
+    request_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_requests_run ON pending_requests (run_id, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_dedupe_run
     ON messages (run_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_run ON messages (run_id, turn_id, created_at);
@@ -142,6 +155,16 @@ def _parse_dt(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value else None
 
 
+def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 class Store:
     """SQLite 持久化：runs / sessions / messages / steps / run_events。"""
 
@@ -154,6 +177,7 @@ class Store:
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(_SCHEMA)
             self._ensure_column("runs", "phase", "phase TEXT NOT NULL DEFAULT 'created'")
             self._ensure_column("runs", "current_turn", "current_turn INTEGER NOT NULL DEFAULT 0")
@@ -206,11 +230,14 @@ class Store:
                    metadata: dict[str, Any] | None = None, *,
                    phase: RunPhase | None = None,
                    current_turn: int | None = None) -> None:
+        if status is not None or phase is not None:
+            # 状态/阶段写入统一收口到 transition_run；legacy 管理入口不额外校验迁移。
+            self.transition_run(
+                run_id, status=status, phase=phase, current_turn=current_turn,
+                metadata=metadata, validate=False,
+            )
+            return
         values: dict[str, Any] = {"updated_at": _iso(utc_now())}
-        if status is not None:
-            values["status"] = status.value if isinstance(status, RunStatus) else str(status)
-        if phase is not None:
-            values["phase"] = phase.value if isinstance(phase, RunPhase) else str(phase)
         if current_turn is not None:
             values["current_turn"] = current_turn
         if metadata is not None:
@@ -225,10 +252,30 @@ class Store:
                 (*values.values(), run_id),
             )
 
+    def patch_run_metadata(self, run_id: str,
+                           patch: dict[str, Any]) -> dict[str, Any]:
+        """事务内读取旧 metadata、深合并 patch 并写回，避免并发覆盖其他字段。"""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT metadata FROM runs WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"未知 run_id: {run_id}")
+            current = json.loads(row["metadata"] or "{}")
+            if not isinstance(current, dict):
+                current = {}
+            merged = _deep_merge(current, patch)
+            self._conn.execute(
+                "UPDATE runs SET metadata = ?, updated_at = ? WHERE run_id = ?",
+                (_dump(merged), _iso(utc_now()), run_id),
+            )
+            return merged
+
     def transition_run(self, run_id: str, *, status: RunStatus | None = None,
                        phase: RunPhase | None = None,
                        current_turn: int | None = None,
                        metadata: dict[str, Any] | None = None,
+                       metadata_patch: dict[str, Any] | None = None,
                        event_type: str | None = None,
                        step_id: str | None = None,
                        payload: dict[str, Any] | None = None,
@@ -265,13 +312,18 @@ class Store:
 
             values: dict[str, Any] = {"updated_at": _iso(utc_now())}
             if status is not None:
-                values["status"] = status.value
+                values["status"] = status.value if isinstance(status, RunStatus) else str(status)
             if phase is not None:
-                values["phase"] = phase.value
+                values["phase"] = phase.value if isinstance(phase, RunPhase) else str(phase)
             if current_turn is not None:
                 values["current_turn"] = current_turn
             if metadata is not None:
                 values["metadata"] = _dump(metadata)
+            elif metadata_patch is not None:
+                existing = json.loads(row["metadata"] or "{}")
+                if not isinstance(existing, dict):
+                    existing = {}
+                values["metadata"] = _dump(_deep_merge(existing, metadata_patch))
             assignments = ", ".join(f"{key} = ?" for key in values)
             self._conn.execute(
                 f"UPDATE runs SET {assignments} WHERE run_id = ?",
@@ -313,6 +365,117 @@ class Store:
         with self._lock:
             rows = self._conn.execute(query, params).fetchall()
         return [self._row_to_run(row) for row in rows]
+
+    # ---- pending approval / question requests ----------------------------
+
+    def save_pending_request(self, request_id: str, *, kind: str, run_id: str,
+                             agent: str, payload: dict[str, Any],
+                             expires_at: datetime | str | float) -> None:
+        if isinstance(expires_at, datetime):
+            expires_iso = _iso(expires_at)
+        elif isinstance(expires_at, (int, float)):
+            expires_iso = _iso(datetime.fromtimestamp(expires_at, tz=timezone.utc))
+        else:
+            expires_iso = str(expires_at)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO pending_requests"
+                " (request_id, kind, run_id, agent, payload, status, created_at,"
+                " expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, NULL)",
+                (request_id, kind, run_id, agent, _dump(payload),
+                 _iso(utc_now()), expires_iso),
+            )
+
+    def update_pending_request_status(self, request_id: str, status: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE pending_requests SET status = ?, resolved_at = ?"
+                " WHERE request_id = ? AND status = 'pending'",
+                (status, _iso(utc_now()), request_id),
+            )
+
+    def list_pending_requests(self, run_id: str | None = None,
+                              status: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM pending_requests"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY created_at ASC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [
+            {
+                "request_id": row["request_id"],
+                "kind": row["kind"],
+                "run_id": row["run_id"],
+                "agent": row["agent"],
+                "payload": json.loads(row["payload"] or "{}"),
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "expires_at": row["expires_at"],
+                "resolved_at": row["resolved_at"],
+            }
+            for row in rows
+        ]
+
+    def reconcile_on_startup(self, *, now: datetime | None = None,
+                             expire_all_pending: bool = True) -> dict[str, Any]:
+        """启动自愈：旧进程遗留挂起请求置为 expired，未结束 running run 转 recovering。"""
+        stamp = now or utc_now()
+        now_iso = _iso(stamp)
+        recovered_runs: list[str] = []
+        expired_requests: list[str] = []
+        with self._lock, self._conn:
+            if expire_all_pending:
+                rows = self._conn.execute(
+                    "SELECT request_id FROM pending_requests WHERE status = 'pending'",
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT request_id FROM pending_requests"
+                    " WHERE status = 'pending' AND expires_at <= ?",
+                    (now_iso,),
+                ).fetchall()
+            for row in rows:
+                expired_requests.append(row["request_id"])
+                self._conn.execute(
+                    "UPDATE pending_requests SET status = 'expired', resolved_at = ?"
+                    " WHERE request_id = ? AND status = 'pending'",
+                    (now_iso, row["request_id"]),
+                )
+            run_rows = self._conn.execute(
+                "SELECT * FROM runs WHERE status = ?", (RunStatus.RUNNING.value,),
+            ).fetchall()
+            for row in run_rows:
+                metadata = json.loads(row["metadata"] or "{}")
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata = _deep_merge(metadata, {
+                    "recovery_needed": True,
+                    "recovery_reason": "startup_reconcile",
+                    "recovered_at": now_iso,
+                })
+                self._conn.execute(
+                    "UPDATE runs SET phase = ?, metadata = ?, updated_at = ?"
+                    " WHERE run_id = ?",
+                    (RunPhase.RECOVERING.value, _dump(metadata), now_iso, row["run_id"]),
+                )
+                recovered_runs.append(row["run_id"])
+                self._append_event_tx(
+                    row["run_id"], "run_startup_reconciled", RunPhase.RECOVERING,
+                    payload={"previous_phase": row["phase"], "status": row["status"]},
+                )
+        return {
+            "expired_pending_requests": expired_requests,
+            "recovered_running_runs": recovered_runs,
+        }
 
     # ---- sessions ---------------------------------------------------------
 

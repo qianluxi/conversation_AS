@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -87,8 +88,34 @@ def test_evaluation_runs_real_command_and_writes_hashed_manifest(tmp_path: Path)
     assert "visual_quality" in prompt
     assert "frame.png" in prompt
     assert "sha256=" in prompt
-    assert review_cites_evaluation(["visual_quality 截图 frame.png 已检查"], report) is True
+    sha_prefix = report.artifacts[0].sha256[:12]
+    assert review_cites_evaluation([f"[PASS] visual_quality sha256={sha_prefix}"], report) is True
     assert review_cites_evaluation(["只看代码风格"], report) is False
+    assert review_cites_evaluation(["visual_quality 看起来不错"], report) is False
+
+    def cited(citations: list[dict]) -> object:
+        from agentorchestrator.review import ReviewResult
+        return ReviewResult(
+            decision="approved", summary="ok", findings=[],
+            evidence=["evidence"], citations=citations, confidence=0.9,
+        )
+
+    assert review_cites_evaluation(cited([
+        {"type": "criterion", "id": "visual_quality", "passed": True},
+        {"type": "command", "id": "capture", "passed": True},
+    ]), report) is True
+    assert review_cites_evaluation(cited([
+        {"type": "artifact", "path": report.artifacts[0].path,
+         "sha256_prefix": sha_prefix},
+    ]), report) is True
+    assert review_cites_evaluation(cited([
+        {"type": "criterion", "id": "visual_quality", "passed": False},
+    ]), report) is False
+    assert review_cites_evaluation(cited([
+        {"type": "command", "id": "capture", "passed": True},
+        {"type": "criterion", "id": "unknown", "passed": True},
+    ]), report) is False
+    assert review_cites_evaluation(["short"], report) is False
 
 
 def test_failed_command_fails_criteria_and_records_exit_code(tmp_path: Path) -> None:
@@ -165,6 +192,115 @@ def test_command_timeout_is_failure_not_success(tmp_path: Path) -> None:
     assert report.commands[0].timed_out is True
     assert report.commands[0].passed is False
     assert "超时" in (report.commands[0].error or "")
+
+
+def test_artifact_paths_cannot_escape_workspace_or_output_dir(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"secret")
+    parent_secret = tmp_path / "parent-secret.png"
+    parent_secret.write_bytes(b"secret")
+    symlink = workspace / "link.png"
+    symlink_created = False
+    try:
+        os.symlink(outside, symlink)
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        pass
+    artifacts = [str(outside), "../parent-secret.png"]
+    if symlink_created:
+        artifacts.append("link.png")
+    command = EvaluationCommandSettings(
+        id="capture",
+        command=[sys.executable, "-c", "print('no artifacts')"],
+        criteria=[
+            "runtime_stability", "visual_quality", "interaction_flow",
+            "performance", "gameplay_flow",
+        ],
+        artifacts=artifacts,
+    )
+    report = run(run_product_evaluation(
+        workspace=str(workspace),
+        settings=_settings(tmp_path, command),
+        requirements={},
+        run_id="run_sandbox",
+        round_no=1,
+    ))
+    assert report.status == "failed"
+    assert report.artifacts == []
+    visual = next(item for item in report.criteria if item.id == "visual_quality")
+    assert visual.passed is False
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True, text=True, check=False,
+        )
+        return str(pid) in (result.stdout or "")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _force_kill_pid(pid: int) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                       capture_output=True, check=False)
+    else:
+        import signal
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_timeout_kills_child_process_tree(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    pid_file = workspace / "child.pid"
+    script = workspace / "spawn_child.py"
+    script.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    command = EvaluationCommandSettings(
+        id="capture",
+        command=[sys.executable, "spawn_child.py", str(pid_file)],
+        criteria=[
+            "runtime_stability", "visual_quality", "interaction_flow",
+            "performance", "gameplay_flow",
+        ],
+        timeout=1.5,
+    )
+    child_pid: int | None = None
+    try:
+        report = run(run_product_evaluation(
+            workspace=str(workspace),
+            settings=_settings(tmp_path, command),
+            requirements={},
+            run_id="run_tree",
+            round_no=1,
+        ))
+        assert report.commands[0].timed_out is True
+        assert pid_file.is_file()
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.time() + 3
+        while time.time() < deadline and _pid_alive(child_pid):
+            time.sleep(0.1)
+        assert _pid_alive(child_pid) is False
+    finally:
+        if child_pid is not None and _pid_alive(child_pid):
+            _force_kill_pid(child_pid)
 
 
 def test_required_evidence_without_commands_fails_closed(tmp_path: Path) -> None:

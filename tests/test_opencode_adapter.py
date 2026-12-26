@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from pathlib import Path
@@ -292,8 +291,6 @@ def test_inactivity_timeout_only_without_active_tool() -> None:
 
 
 def test_poll_request_is_bounded_by_request_timeout() -> None:
-    state: dict[str, Any] = {"messages": []}
-
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if request.method == "POST" and path == "/session":
@@ -532,22 +529,81 @@ def test_subagent_permission_is_handled_by_parent_run(tmp_path: Path) -> None:
     run(scenario())
 
 def test_autonomy_profile_controls_bash_permission() -> None:
+    from agentorchestrator.runtime import apply_autonomy
+
     adapter = OpenCodeAdapter("oc", _settings())
-    adapter.autonomy_profile = "workspace"
+    apply_autonomy({"oc": adapter}, "workspace")
     assert adapter._permission_decision(
         "bash", [], {"command": "node --test tests/controls.test.mjs"},
     ) == "allow"
     assert adapter._permission_decision(
         "bash", [], {"command": "Remove-Item -Recurse F:\\data"},
-    ) == "ask"
-    adapter.autonomy_profile = "full"
+    ) == "deny"
+    apply_autonomy({"oc": adapter}, "full")
+    # deny 是硬拦截：full 自治也不能绕过 delete 规则。
     assert adapter._permission_decision(
         "bash", [], {"command": "Remove-Item -Recurse F:\\data"},
+    ) == "deny"
+    assert adapter._permission_decision(
+        "bash", [], {"command": "node --test"},
     ) == "allow"
-    adapter.autonomy_profile = "supervised"
+    assert adapter._permission_decision(
+        "bash", [], {"command": "git status && rm -rf /"},
+    ) == "deny"
+    apply_autonomy({"oc": adapter}, "supervised")
     assert adapter._permission_decision(
         "bash", [], {"command": "node --test"},
     ) == "ask"
+
+
+def test_safe_command_whitelist_blocks_shell_and_script_injection() -> None:
+    from agentorchestrator.adapters.opencode_permissions import safe_command
+
+    assert safe_command("node --test tests/controls.test.mjs") is True
+    assert safe_command("python -m pytest tests/test_a.py") is True
+    assert safe_command("pytest -q") is True
+    assert safe_command("npm test") is True
+    assert safe_command("npm run lint") is True
+    assert safe_command("ruff check src") is True
+    assert safe_command("git diff --cached") is True
+
+    for command in (
+        "git status && rm -rf /",
+        "pytest; whoami",
+        "npm run test | sh",
+        "bash rm -rf /",
+        "git status > out.txt",
+        "node --eval process.exit(1)",
+        "node -e process.exit(1)",
+        "node --test $(evil)",
+        "python -c 'print(1)'",
+        "python -m pytest -c evil.ini",
+        "python -m os",
+        "python script.py",
+        "npm run dev",
+        "npm run test -- evil.js",
+        "npm run test -- --eval=x",
+        "git diff --ext-diff",
+        "C:/Windows/node.exe --test a.js",
+    ):
+        assert safe_command(command) is False, command
+
+
+def test_permission_denies_even_without_metadata_and_empty_read_patterns() -> None:
+    from agentorchestrator.runtime import apply_autonomy
+
+    adapter = OpenCodeAdapter("oc", _settings())
+    apply_autonomy({"oc": adapter}, "full")
+    assert adapter._permission_decision("bash", ["rm -rf /"]) == "deny"
+    assert adapter._permission_decision("bash", [], {"command": "git status && whoami"}) == "ask"
+    assert adapter._permission_decision("read", []) == "ask"
+    assert adapter._permission_decision("list", []) == "ask"
+    assert adapter._permission_decision("glob", []) == "ask"
+    assert adapter._permission_decision("grep", []) == "ask"
+    # 危险命令即使携带合法元数据也不能在 full 下放行
+    assert adapter._permission_decision(
+        "bash", [], {"command": "npm test; rm -rf /"},
+    ) == "deny"
 
 def test_question_recommended_answer_prefers_marked_option() -> None:
     answers = OpenCodeAdapter._recommended_answers([{

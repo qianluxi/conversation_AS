@@ -141,7 +141,7 @@ def test_ui_page_and_mock_run(tmp_path: Path) -> None:
             assert client.get("/api/runs/does-not-exist").status_code == 404
             assert client.post(f"/api/runs/{run_id}/cancel", json={}).status_code == 409
             assert client.post(f"/api/runs/{run_id}/wait", json={}).status_code == 404
-            assert client.post(f"/api/runs/{run_id}/abort").status_code == 200
+            assert client.post(f"/api/runs/{run_id}/abort", json={}).status_code == 200
     finally:
         store.close()
 

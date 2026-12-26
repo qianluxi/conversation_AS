@@ -373,7 +373,6 @@ def test_late_chunk_after_uncertain_stays_with_old_prompt() -> None:
 
 
 def test_failed_rpc_post_clears_pending() -> None:
-    import asyncio
 
     settings = WorkBuddyAcpSettings(
         base_url="https://control.test", bootstrap_prompt="boot",
@@ -450,7 +449,6 @@ def test_chunks_extend_acp_activity_window() -> None:
     run(scenario())
 
 def test_active_acp_tool_prevents_idle_timeout() -> None:
-    import asyncio
 
     settings = WorkBuddyAcpSettings(
         base_url="https://control.test", bootstrap_prompt="boot",

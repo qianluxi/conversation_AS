@@ -60,6 +60,12 @@ class WorkBuddyIpcAdapter(AgentAdapter):
     """
 
     kind = "workbuddy_ipc"
+    supports_streaming = True
+    supports_remote_abort = False
+
+    @property
+    def max_response_bytes(self) -> int:
+        return max(655360, int(self.settings.response_soft_limit_bytes))
 
     def __init__(self, name: str, settings: WorkBuddyIpcSettings,
                  chat_fn: ChatFn | None = None,
@@ -320,7 +326,8 @@ class WorkBuddyIpcAdapter(AgentAdapter):
             pipes = getattr(client, "pipes", []) or []
             return HealthStatus(
                 True, f"WorkBuddy IPC 可用：{', '.join(pipes)}",
-                metadata={"client_id": self.settings.client_id},
+                metadata={"client_id": self.settings.client_id,
+                          "capabilities": self.capabilities()},
             )
         except AdapterError as exc:
             return HealthStatus(False, str(exc))

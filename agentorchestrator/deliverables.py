@@ -201,6 +201,7 @@ def render_deliverable(store: Any, run_id: str) -> Path:
         f"- WorkBuddy 模型：`{metadata.get('workbuddy_model') or '配置默认'}`",
         f"- 自治级别：`{metadata.get('autonomy_profile') or 'workspace'}`",
         f"- 验收要求：`{metadata.get('requirements') or {}}`",
+        f"- Reviewer 模式：`{metadata.get('reviewer_mode') or workflow.get('reviewer_mode') or 'unknown'}`",
         f"- 创建时间：{run.created_at.isoformat()}",
         f"- 更新时间：{run.updated_at.isoformat()}",
         f"- 生成时间：{_utc_now()}",

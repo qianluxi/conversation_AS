@@ -5,7 +5,7 @@
 一个本地 Python 协调器：**不**让两个智能体直接互发消息，而是由协调器统一管理
 会话映射、消息协议、状态机、结构化审查、持久化与故障恢复。
 
-项目名 `agentorchestrator`，当前版本 `0.34.0`，要求 Python `>=3.11`
+项目名 `agentorchestrator`，当前版本 `0.35.0`，要求 Python `>=3.11`
 （与 `pyproject.toml` 一致；构建后端为 setuptools>=68）。
 
 > 首次使用请看 **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)**（安装、配置、
@@ -102,12 +102,18 @@ start.bat --port 8766 --token my-password
      "problem": "存在数据泄漏", "suggested_action": "调整时间窗口"}
   ],
   "evidence": ["pytest -q 输出"],
+  "citations": [
+    {"type": "criterion | command | artifact", "id": "criterion/command id",
+     "path": "artifact 绝对路径", "sha256_prefix": "前 12 位", "passed": true}
+  ],
   "confidence": 0.9
 }
 ```
 
+- 只接受整段合法 JSON 或单一 ```json 代码块；不再扫描正文中的 `{...}`、不再自动给未转义引号补反斜杠。
+  解析失败会携带具体 ValidationError 原文最多做 1 次格式纠错重试，仍失败则 fail-closed；
 - 未知字段、缺字段、空 `summary` → 非法；
-- `approved` 必须至少一条非空 `evidence`，且 `confidence >= 0.8`；
+- `approved` 必须至少一条非空 `evidence`，且 `confidence >= 0.8`；可选 `citations` 由协调器逐项严格校验；
 - 存在 `high`/`critical` finding 时禁止 `approved`；
 - 「我不认为已经达到 APPROVED 的标准」无法解析，按失败处理，不会误批准；
 - Planner 不得把实现/新建/修复任务降级为文档复核；Reviewer 会拿到用户原始目标，
@@ -245,6 +251,44 @@ UI 默认启用「双 Agent 讨论」（可关闭）：
 - 配置示例见 `config.example.yaml` 的 `evaluation` 段；项目没有产品命令时保留 `commands: []`
   即不启用产品实测门禁，但 Planner/Reviewer 仍会收到对应项目类型的验收维度指引。
 
+### 3.5 安全、证据与持久化加固（0.35.0，P0/P1）
+
+- **OpenCode 命令白名单**（`adapters/opencode_permissions.py`）：自动放行不再用前缀匹配，
+  改为 `shlex.split` 后按（可执行文件、子命令）精确判定；禁止 `; & | \` > < $` 与换行等 shell
+  元字符；`python -m` 仅允许 pytest/unittest/py_compile/compileall/mypy 且拒绝 `-c/eval`；
+  `npm test` / `npm run test|lint|build|typecheck` 校验参数不含危险 flag/脚本路径；`node` 仅
+  `--test/--check` 且不接受额外选项；`git` 仅只读子命令并屏蔽 `--ext-diff/--output` 等。
+  `deny` 规则在 evaluate 权限前硬拦截，`full` 自治也不能绕过 delete/execute deny；
+  `read/list/glob/grep` 的 patterns 为空时改为 `ask` 而非自动 allow。
+- **评估器沙箱与进程树**：`evaluation.py` 的产物匹配解析后强制落在工作区或评估输出目录内
+  （拒绝绝对路径越界、`../` 逃逸和指向外部的 symlink）；实测命令在独立进程组/新会话运行，
+  超时或取消时 POSIX `killpg`、Windows `taskkill /T /F` 杀整棵子进程树。
+- **Web 安全边界**：所有 POST/PUT/DELETE/PATCH 要求 `Content-Type: application/json`，
+  若带 `Origin/Referer` 必须匹配当前 Host 或回环白名单；Host 仅允许回环地址及显式配置
+  （`create_app(allowed_hosts=...)` 或 `AGENTORCHESTRATOR_ALLOWED_HOSTS`，CLI 自动加入 `--host`）。
+  非回环部署仍强制 UI token。
+- **WorkBuddy 本地锁**：`aclose()` 在非 IDLE 状态保留跨进程锁，隔离/运行状态写入相邻
+  `.state.json` 锁元数据（重启可恢复 QUARANTINED/RUNNING）；只在 `recover_reply()` 成功或
+  `release_quarantine(force=True)` 后释放。
+- **工作区验证**：`capture_workspace` 通过 `asyncio.to_thread` 移出事件循环；git 仓库只对
+  `git status --porcelain` 的变更/未跟踪/忽略文件计算内容哈希并纳入 `git diff --cached`，
+  非 git 工作区才退回全树指纹；失败原因（`too_many_files`、`scan_timeout`、`file_too_large` 等）
+  原样写入错误；`expected_files` 落在 `data/dist/build` 等排除目录时自动放开对应顶层目录。
+- **审查与讨论**：Reviewer 可选结构化 `citations`（criterion/command/artifact）逐项严格匹配，
+  旧文本 evidence 只能命中产物 SHA-256 前 12 位、报告清单文件名或带 PASS 状态的精确 ID；
+  双 Agent 回退显式标记 `reviewer_mode=same_model_isolated_session`，游戏/Web 项目在该模式下
+  没有通过的产品实测硬门禁会拒绝批准。讨论未收敛时早退阻断，不再浪费一次契约生成 LLM 调用；
+  提示词中的长方案/质疑改为保留头尾、中间标注省略字节数。
+- **存储一致性**：SQLite 开启 `PRAGMA foreign_keys=ON`；新增 `Store.patch_run_metadata()`
+  在单事务内深合并元数据，`save_workflow()` 与 `finish()` 不再整块覆盖并发字段；
+  `update_run()` 的状态/阶段修改统一走 `transition_run()`。
+- **启动自愈**：新增 `pending_requests` 表持久化权限审批与提问（含 expires_at/status）；
+  服务启动调用 `reconcile_on_startup()`，旧进程遗留挂起请求置为 `expired`，无活跃句柄的
+  `running` run 标记 `recovering` 并写入 `recovery_needed` 元数据与审计事件。
+- **适配器能力标志**：`AgentAdapter` 声明 `supports_streaming / supports_remote_abort /
+  supports_filesystem / supports_read_only_sessions / requires_global_remote_gate /
+  max_response_bytes` 并提供 `capabilities()`；讨论会话派生和本地助理全局门优先按能力判断。
+
 讨论记录保存在 workflow 和消息中，每轮 A/B 节点都有持久化检查点；运行详情
 「双 Agent 讨论」卡片按状态显示进行中/已收敛/未收敛已阻断/异常终止，并展示当前
 轮次、等待角色、最新方案、最新质疑和 ImplementationContract/AnalysisBrief。存在
@@ -279,8 +323,9 @@ IDLE → SUBMITTED → RUNNING → IDLE
 - 同一 `base_url` 还会使用 `lock_file` 跨进程互斥，防止两个协调器同时操作
   同一个本地助理；
 - 等待超时**不释放**远端占用，而是进入 `QUARANTINED`，新消息被立即拒绝；
-- `recover_reply()` 查到回复才自动解除；否则需要
-  `release --force` 人工确认；
+- `restore/recover/release` 状态会持久化到锁文件相邻 `.state.json`，重启后恢复隔离/运行态；
+  只有 `recover_reply()` 查到回复或 `release --force` 人工确认才释放跨进程锁；
+- `aclose()` 在隔离/运行态不会提前释放 `_file_lock`；
 - 跨 run 保护：只要数据库里存在 `workbuddy_local` 的未确认消息，`ask()` 就会拒绝；
 - 三种取消语义：`cancel_wait()`（只停本地）、`remote_abort()`（不支持，明确抛错）、
   `cancel()`（保守等于 `cancel_wait()`）。
@@ -291,9 +336,12 @@ IDLE → SUBMITTED → RUNNING → IDLE
 （不只是 mtime/size），把“协调器实测工作区”写入 Reviewer 提示词和
 `workflow.verification`。这不依赖模型自报的证据：
 
-- git 仓库：采集 `git HEAD / status / diff`，并附加文件内容指纹；
-- 非 git 工作区或 git 不可用：自动切换为文件内容指纹模式（`vcs=filesystem`），
-  前后文件树新增/修改/删除同样可判定，`require_code_change` 不需要先 `git init`。
+- git 仓库：使用 `git status --porcelain` + `git diff --cached`，仅对变更/未跟踪/忽略文件
+  计算内容指纹（干净仓库不扫全树）；非 git 工作区或 git 不可用：自动切换为文件内容指纹模式
+  （`vcs=filesystem`），前后文件树新增/修改/删除同样可判定，`require_code_change` 不需要先
+  `git init`。快照采集在 `asyncio.to_thread` 中执行，不阻塞 FastAPI 事件循环。
+- `expected_files` 位于被排除目录（如 `dist/app.js`）时自动放开对应顶层目录，保证交付物变化
+  可被检测；快照失败会报告真实的 `too_many_files / scan_timeout / file_too_large` 等原因。
 
 当 OpenCode 执行角色为 `plan`（只读）时：
 

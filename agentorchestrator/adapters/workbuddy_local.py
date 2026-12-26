@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -75,6 +77,8 @@ class WorkBuddyLocalAdapter(AgentAdapter):
 
     kind = "workbuddy_local"
     session_placeholder = "workbuddy-local"
+    supports_remote_abort = False
+    requires_global_remote_gate = True
 
     def __init__(self, name: str, settings: WorkBuddyLocalSettings,
                  auth: WorkBuddyAuth | None = None,
@@ -95,6 +99,8 @@ class WorkBuddyLocalAdapter(AgentAdapter):
             gate = LocalAssistantGate(lock=lock or asyncio.Lock())
         self._gate = gate
         self._file_lock = CrossProcessFileLock(settings.lock_file)
+        self._state_file = Path(settings.lock_file).with_suffix(".state.json")
+        self._restore_persisted_state()
 
     # ---- http -------------------------------------------------------------
 
@@ -146,6 +152,41 @@ class WorkBuddyLocalAdapter(AgentAdapter):
 
     # ---- gate helpers -----------------------------------------------------
 
+    def _persist_state(self) -> None:
+        snapshot = self._gate.snapshot()
+        target = self._state_file
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if snapshot["phase"] == LocalAssistantPhase.IDLE.value:
+                target.unlink(missing_ok=True)
+                return
+            temp = target.with_suffix(".tmp")
+            temp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+            temp.replace(target)
+        except OSError:
+            log.warning("无法持久化 WorkBuddy 本地助理隔离状态：%s", target)
+
+    def _restore_persisted_state(self) -> None:
+        if self._gate.phase is not LocalAssistantPhase.IDLE:
+            return
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+            phase = LocalAssistantPhase(str(raw.get("phase") or "idle"))
+        except (OSError, ValueError, TypeError):
+            return
+        if phase is LocalAssistantPhase.IDLE:
+            return
+        try:
+            self._file_lock.acquire()
+        except CrossProcessLockError:
+            # 另一个活跃进程持有锁；保留它的状态，不覆盖 gate。
+            return
+        self._gate.phase = phase
+        self._gate.message_id = raw.get("message_id")
+        self._gate.owner = self.name
+        self._gate.reason = str(raw.get("reason") or "从持久化锁元数据恢复隔离状态")
+        self._gate.updated_at = _now()
+
     def _set_gate(self, phase: LocalAssistantPhase, *, message_id: str | None = None,
                   reason: str = "") -> None:
         self._gate.phase = phase
@@ -153,6 +194,7 @@ class WorkBuddyLocalAdapter(AgentAdapter):
         self._gate.reason = reason
         self._gate.owner = self.name if phase is not LocalAssistantPhase.IDLE else None
         self._gate.updated_at = _now()
+        self._persist_state()
 
     async def _mark(self, phase: LocalAssistantPhase, *, message_id: str | None = None,
                     reason: str = "") -> None:
@@ -334,7 +376,15 @@ class WorkBuddyLocalAdapter(AgentAdapter):
         await self.cancel_wait(session_id)
 
     async def aclose(self) -> None:
-        self._file_lock.release()
+        # 远端任务未确认（RUNNING/SUBMITTED/QUARANTINED）时保留跨进程锁，避免新进程误以为
+        # 本地助理空闲而重复提交；只有 IDLE 或 recover/release_quarantine 后才释放。
+        if self._gate.phase is LocalAssistantPhase.IDLE:
+            self._file_lock.release()
+        else:
+            log.warning(
+                "WorkBuddy 本地助理状态为 %s，关闭连接时保留跨进程锁（需 recover/release）",
+                self._gate.phase.value,
+            )
         if self._owns_client and self._client is not None:
             await self._client.aclose()
         await self._auth.aclose()

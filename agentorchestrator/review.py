@@ -30,6 +30,24 @@ class Finding(BaseModel):
     suggested_action: str | None = None
 
 
+class Citation(BaseModel):
+    """Reviewer 对协调器实测证据的结构化引用；协调器逐项严格校验。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["criterion", "command", "artifact"]
+    id: str | None = None
+    path: str | None = None
+    sha256_prefix: str | None = None
+    passed: bool | None = None
+
+    @model_validator(mode="after")
+    def _has_identifier(self) -> "Citation":
+        if not any((self.id, self.path, self.sha256_prefix)):
+            raise ValueError("citation 至少需要 id、path 或 sha256_prefix")
+        return self
+
+
 MIN_APPROVAL_CONFIDENCE = 0.8
 
 
@@ -41,6 +59,7 @@ class ReviewResult(BaseModel):
     user_summary: str | None = None
     findings: list[Finding] = Field(default_factory=list)
     evidence: list[str]
+    citations: list[Citation] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0)
 
     @model_validator(mode="after")
@@ -82,69 +101,37 @@ REVIEW_CONTRACT = f"""只输出一个 JSON 对象，不要输出 JSON 之外的�
     }}
   ],
   "evidence": ["可复核的证据，例如命令、文件片段、测试结果（approved 时不能为空）"],
+  "citations": [
+    {{
+      "type": "criterion" | "command" | "artifact",
+      "id": "验收维度 id 或命令 id（criterion/command 时必需）",
+      "path": "产物绝对路径（artifact 时必需）",
+      "sha256_prefix": "产物 SHA-256 前 12 位（artifact 时可提供）",
+      "passed": true
+    }}
+  ],
   "confidence": 0.0
 }}
 规则：只有证据充分且确认满足要求时才允许 approved；approved 至少需要一条
 evidence 且 confidence >= {MIN_APPROVAL_CONFIDENCE}；存在 high/critical finding
 时不能 approved；revision_required 必须至少有一条 finding；无法完成审查或缺少
 关键信息时用 blocked。不得输出未定义的字段。
-JSON 字符串值内部的双引号必须转义为 \\" 或改用中文引号“”，禁止直接嵌套未转义的英文双引号。"""
+存在协调器产品实测报告时：必须只引用报告中真实存在且通过的 criterion/command/artifact；
+citations 可选但一旦提供必须逐项严格匹配；无 citations 时 evidence 也必须包含
+产物 SHA-256 前 12 位、报告清单文件名，或带 PASS 状态的精确 criterion/command id，
+禁止仅凭模糊关键词审批。"""
 
-_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
-_MAX_QUOTE_REPAIRS = 64
-_MAX_REPAIR_CANDIDATES = 64
-
-
-def _decode_repaired_json(candidate: str) -> Any | None:
-    """解析候选文本，并逐个转义字符串值内未转义的英文双引号。"""
-    repaired = candidate.lstrip()
-    for _ in range(_MAX_QUOTE_REPAIRS):
-        try:
-            value, _end = json.JSONDecoder().raw_decode(repaired)
-            return value
-        except json.JSONDecodeError as exc:
-            if not exc.msg.startswith("Expecting ',' delimiter"):
-                return None
-            cut = exc.pos - 1
-            if cut < 0 or repaired[cut] != '"' or (cut > 0 and repaired[cut - 1] == "\\"):
-                return None
-            repaired = repaired[:cut] + "\\" + repaired[cut:]
-    return None
+_FENCE_FULL = re.compile(r"\A```(?:json)?\s*(\{.*\})\s*```\Z", re.DOTALL | re.IGNORECASE)
 
 
 def _extract_json(text: str) -> Any:
     stripped = text.strip()
+    match = _FENCE_FULL.fullmatch(stripped)
+    payload_text = match.group(1) if match else stripped
     try:
-        return json.loads(stripped)
-    except json.JSONDecodeError:
-        pass
-
-    fenced = _FENCE.search(text)
-    if fenced:
-        try:
-            return json.loads(fenced.group(1))
-        except json.JSONDecodeError:
-            pass
-
-    decoder = json.JSONDecoder()
-    for index, char in enumerate(text):
-        if char != "{":
-            continue
-        try:
-            value, _end = decoder.raw_decode(text[index:])
-            return value
-        except json.JSONDecodeError:
-            continue
-
-    candidates = [stripped]
-    if fenced:
-        candidates.append(fenced.group(1))
-    candidates.extend(text[index:] for index, char in enumerate(text) if char == "{")
-    for candidate in candidates[:_MAX_REPAIR_CANDIDATES]:
-        value = _decode_repaired_json(candidate)
-        if value is not None:
-            return value
-    raise ReviewParseError("审查回复中没有可解析的 JSON 对象")
+        return json.loads(payload_text)
+    except json.JSONDecodeError as exc:
+        raise ReviewParseError(f"审查回复不是合法 JSON：{exc}") from exc
 
 
 def parse_review_result(text: str) -> ReviewResult:
@@ -156,7 +143,7 @@ def parse_review_result(text: str) -> ReviewResult:
     try:
         return ReviewResult.model_validate(payload)
     except ValidationError as exc:
-        raise ReviewParseError(f"审查结果字段不合法：{exc.errors()}") from exc
+        raise ReviewParseError(f"审查结果字段不合法：{exc}") from exc
 
 
 def review_as_prompt(result: ReviewResult) -> str:

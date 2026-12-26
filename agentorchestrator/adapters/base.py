@@ -83,9 +83,25 @@ class AgentAdapter(ABC):
     """统一适配器接口。上层工作流只依赖这些方法。"""
 
     kind: str = "base"
+    supports_streaming: bool = False
+    supports_remote_abort: bool = True
+    supports_filesystem: bool = False
+    supports_read_only_sessions: bool = False
+    requires_global_remote_gate: bool = False
+    max_response_bytes: int | None = None
 
     def __init__(self, name: str) -> None:
         self.name = name
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "supports_streaming": self.supports_streaming,
+            "supports_remote_abort": self.supports_remote_abort,
+            "supports_filesystem": self.supports_filesystem,
+            "supports_read_only_sessions": self.supports_read_only_sessions,
+            "requires_global_remote_gate": self.requires_global_remote_gate,
+            "max_response_bytes": self.max_response_bytes,
+        }
 
     @abstractmethod
     async def health_check(self) -> HealthStatus:

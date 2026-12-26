@@ -380,6 +380,9 @@ python -m agentorchestrator --config config.yaml ui --host 0.0.0.0 --token $env:
 ```
 
 启用后页面、API 和 `/api/docs` 都需要 HTTP Basic Auth：用户名任意，密码为 token。
+所有写请求必须带 `Content-Type: application/json`；浏览器发出的跨站 `Origin/Referer`
+会被拒绝，`Host` 仅允许回环地址与显式配置的域名（`AGENTORCHESTRATOR_ALLOWED_HOSTS`
+逗号分隔，或 CLI 的 `--host`）。局域网 IP 部署请同时设置该环境变量。
 可选参数：`--port 8765`、`--no-browser`（不自动打开浏览器）。
 
 ### 6.2 命令行
@@ -446,7 +449,9 @@ python -m agentorchestrator --config config.yaml run --goal "审查特征工程�
 
 校验规则：
 
-- `approved` 至少一条非空 `evidence`，`confidence >= 0.8`；
+- 只接受整段合法 JSON 或单一 ```json 代码块；未转义引号、正文前后夹杂说明均拒绝，
+  解析失败会带 ValidationError 原文最多做 1 次格式纠错重试，仍失败则 fail-closed；
+- `approved` 至少一条非空 `evidence`，`confidence >= 0.8`；可选 `citations` 由协调器逐项校验；
 - 存在 `high`/`critical` finding 时不能 `approved`；
 - `revision_required` 必须至少一条 finding；
 - 出现未定义字段、缺字段、空 summary → 视为非法，整轮失败。
@@ -651,6 +656,12 @@ asyncio.run(main())
 - Reviewer 已有独立工作区证据与产品实测报告证据门禁；评估器按项目类型检查配置的真实命令
   与产物契约（退出码、日志、路径、哈希、新鲜度、维度通过），不自动判断图像审美或玩法
   趣味性，这些仍需项目配置 visual:diff 等阈值检查并保留人工试玩验收。
+- 权限自动放行改为命令白名单（禁止 shell 元字符，deny 硬拦截），但 OpenCode 自身仍可能在
+  用户确认后运行任意命令；不要把 UI 暴露给不可信网络。
+- WorkBuddy 本地隔离状态持久化在锁文件相邻 `.state.json`，重启后恢复隔离；如该文件损坏
+  需人工核对桌面端历史并用 `release --force` 解除。
+- 待处理权限/问题已持久化；服务重启会把旧进程遗留请求标记 expired，把 running run 标为
+  recovering 等待人工继续/取消，不会自动重放远端任务。
 
 ---
 

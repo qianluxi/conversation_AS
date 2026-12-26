@@ -8,6 +8,7 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -111,6 +112,51 @@ def _is_active(handle: RunHandle | None) -> bool:
 
 def is_loopback_host(host: str) -> bool:
     return host.strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+_LOOPBACK_HOST_NAMES = {"127.0.0.1", "localhost", "::1"}
+_WRITE_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+
+
+def _hostname_from_header(value: str) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else ""
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0]
+    return raw
+
+
+def _allowed_host_names(extra: list[str] | None = None) -> set[str]:
+    names = set(_LOOPBACK_HOST_NAMES)
+    # Starlette TestClient 使用 testserver；只影响 Host 校验，不绕过文件/命令权限。
+    names.add("testserver")
+    values: list[str] = list(extra or [])
+    env = os.environ.get("AGENTORCHESTRATOR_ALLOWED_HOSTS", "")
+    values.extend(item for item in env.split(",") if item.strip())
+    for item in values:
+        cleaned = item.strip()
+        if not cleaned or cleaned in {"0.0.0.0", "::"}:
+            continue
+        parsed = cleaned if "://" not in cleaned else urlparse(cleaned).netloc
+        host = _hostname_from_header(parsed)
+        if host:
+            names.add(host)
+    return names
+
+
+def _origin_allowed(value: str, request_hostname: str) -> bool:
+    raw = str(value or "").strip()
+    if not raw or raw.lower() == "null":
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    source_host = parsed.hostname.lower()
+    return source_host in _LOOPBACK_HOST_NAMES or source_host == request_hostname
 
 
 def _basic_password(header: str) -> str | None:
@@ -227,17 +273,35 @@ def _run_payload(store: Store, handle: RunHandle | None, run_id: str) -> dict[st
 
 
 def create_app(config: AppConfig, store: Store,
-               auth_token: str | None = None) -> FastAPI:
+               auth_token: str | None = None,
+               allowed_hosts: list[str] | None = None) -> FastAPI:
     app = FastAPI(title="conversation_AS", docs_url="/api/docs", redoc_url=None)
     app.state.config = config
     app.state.store = store
     app.state.handles = {}
-    app.state.permission_broker = PermissionBroker()
-    app.state.question_broker = QuestionBroker()
+    app.state.permission_broker = PermissionBroker(store=store)
+    app.state.question_broker = QuestionBroker(store=store)
     app.state.auth_token = auth_token
+    app.state.allowed_hosts = frozenset(_allowed_host_names(allowed_hosts))
+    app.state.startup_reconcile = store.reconcile_on_startup()
 
     @app.middleware("http")
     async def require_auth(request: Request, call_next):
+        hostname = _hostname_from_header(request.headers.get("host", ""))
+        if not hostname or hostname not in request.app.state.allowed_hosts:
+            return JSONResponse({"detail": "Invalid Host header"}, status_code=403)
+        if request.method.upper() in _WRITE_METHODS:
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return JSONResponse(
+                    {"detail": "Write requests require Content-Type: application/json"},
+                    status_code=415,
+                )
+            source = request.headers.get("origin") or request.headers.get("referer")
+            if source and not _origin_allowed(source, hostname):
+                return JSONResponse(
+                    {"detail": "Cross-site request rejected"}, status_code=403,
+                )
         token = request.app.state.auth_token
         if not token:
             return await call_next(request)

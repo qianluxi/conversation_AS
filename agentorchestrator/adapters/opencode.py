@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -15,6 +14,7 @@ from uuid import uuid4
 import httpx
 
 from ..config import OpencodeSettings
+from .opencode_permissions import safe_command
 from .base import (
     AdapterAuthError,
     AdapterError,
@@ -53,6 +53,10 @@ class OpenCodeAdapter(AgentAdapter):
     """
 
     kind = "opencode"
+    supports_streaming = True
+    supports_remote_abort = True
+    supports_filesystem = True
+    supports_read_only_sessions = True
 
     def __init__(self, name: str, settings: OpencodeSettings,
                  client: httpx.AsyncClient | None = None) -> None:
@@ -356,40 +360,36 @@ class OpenCodeAdapter(AgentAdapter):
 
     @staticmethod
     def _safe_command(command: str) -> bool:
-        text = str(command or "").strip().lower()
-        if not text:
-            return False
-        prefixes = (
-            "node --test", "node --check", "npm test", "npm run test",
-            "npm run lint", "pytest", "python -m pytest", "python -m py_compile",
-            "ruff ", "git status", "git diff", "git log", "git show", "git rev-parse",
-            "get-childitem", "get-content", "select-string", "where.exe", "dir ",
-            "ls ", "cat ", "rg ", "findstr ",
-        )
-        return text.startswith(prefixes)
+        return safe_command(command)
 
     def _permission_decision(self, name: str, patterns: list[str],
                              metadata: dict[str, Any] | None = None) -> str:
         name = name.strip().lower()
         allowed = bool(patterns) and all(self._pattern_allowed(item) for item in patterns)
-        if name in {"read", "list", "glob", "grep"}:
-            return "allow" if (not patterns or allowed) else "ask"
-        if name in {"external_directory", "edit", "write"}:
-            return "allow" if allowed else "ask"
         if name in {"bash", "execute", "command", "shell"}:
-            if self.autonomy_profile == "full":
-                return "allow"
             meta = metadata if isinstance(metadata, dict) else {}
-            if self.autonomy_profile == "workspace" and self._safe_command(
-                str(meta.get("command") or "")
-            ):
+            command = str(meta.get("command") or (patterns[0] if patterns else ""))
+            category = self.settings.permissions.category(
+                f"{name} {command} {' '.join(str(item) for item in patterns)}"
+            )
+            if category == "deny":
+                return "deny"
+            if not self._safe_command(command):
+                return "ask"
+            if self.autonomy_profile in {"workspace", "full"}:
                 return "allow"
             return "ask"
         category = self.settings.permissions.category(
             f"{name} {' '.join(str(item) for item in patterns)}"
         )
         if category == "deny":
-            return "ask"
+            return "deny"
+        if name in {"read", "list", "glob", "grep"}:
+            if not patterns:
+                return "ask"
+            return "allow" if allowed else "ask"
+        if name in {"external_directory", "edit", "write"}:
+            return "allow" if allowed else "ask"
         return category
 
     async def _permission_requests(self, session_id: str) -> list[dict[str, Any]]:

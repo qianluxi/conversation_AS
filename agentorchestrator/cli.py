@@ -261,7 +261,7 @@ def _cmd_ui(config: AppConfig, store: Store, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    app = create_app(config, store, auth_token=token)
+    app = create_app(config, store, auth_token=token, allowed_hosts=[args.host])
     browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     url = f"http://{browser_host}:{args.port}/"
     print(f"图形界面：{url}")

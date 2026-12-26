@@ -48,7 +48,7 @@ def apply_workbuddy_overrides(adapters: dict[str, Any], model: str | None) -> No
 def attach_discussant(adapters: dict[str, Any], worker: str) -> str | None:
     """为 OpenCode worker 创建只读讨论会话适配器。"""
     adapter = adapters.get(worker)
-    if getattr(adapter, "kind", "") != "opencode":
+    if not getattr(adapter, "supports_read_only_sessions", False):
         return None
     name = f"{worker}_discuss"
     settings = adapter.settings.model_copy(update={"agent": "plan"})

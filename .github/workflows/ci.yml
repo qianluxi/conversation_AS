@@ -21,9 +21,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,web]" ruff
-      - name: Syntax / undefined-name checks
+      - name: Syntax and lint checks
         run: |
           python -m compileall -q agentorchestrator tests
-          ruff check agentorchestrator tests --select E9,F63,F7,F82
+          ruff check agentorchestrator tests
       - name: Tests
         run: python -m pytest -q

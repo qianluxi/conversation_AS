@@ -31,6 +31,7 @@ from ..evaluation import (
     evaluation_guidance,
     evaluation_prompt,
     evaluation_required,
+    resolve_evaluation_profile,
     review_cites_evaluation,
     run_product_evaluation,
 )
@@ -107,11 +108,11 @@ class Conversation:
 
     def finish(self, status: RunStatus, phase: RunPhase,
                metadata: dict[str, Any] | None = None) -> None:
-        merged = {**self.run.metadata, **(metadata or {})}
-        merged.setdefault("finished_at", utc_now().isoformat())
+        patch = {**(metadata or {}), "finished_at": utc_now().isoformat()}
         self.run = self.store.transition_run(
             self.run_id, status=status, phase=phase, current_turn=self.turn,
-            metadata=merged, event_type=f"run_{status.value}", payload=metadata or {},
+            metadata_patch=patch, event_type=f"run_{status.value}",
+            payload=metadata or {},
         )
         self.turn = self.run.current_turn
 
@@ -206,7 +207,8 @@ class Conversation:
                 f"run {self.run_id} 已结束（status={self.run.status.value}, "
                 f"phase={self.run.phase.value}），不能继续发送消息。"
             )
-        if adapter.kind == "workbuddy_local":
+        if (getattr(adapter, "requires_global_remote_gate", False)
+                or adapter.kind == "workbuddy_local"):
             pending = self.store.list_unfinished(provider=adapter.kind)
             if pending:
                 sample = ", ".join(
@@ -408,7 +410,7 @@ class Conversation:
         reply_id = str((reply.metadata or {}).get("stored_message_id") or "")
         discussion.update(
             pending_reply_message_id=reply_id,
-            pending_reply_text=reply.text[-8000:],
+            pending_reply_text=_clip_middle(reply.text, 8000),
             pending_reply_status="completed",
         )
         workflow["discussion"] = discussion
@@ -423,9 +425,7 @@ class Conversation:
 
     def save_workflow(self, workflow: dict[str, Any],
                       *, event_type: str = "workflow_checkpoint") -> None:
-        metadata = dict(self.run.metadata)
-        metadata["workflow"] = workflow
-        self.store.update_run(self.run_id, metadata=metadata)
+        self.store.patch_run_metadata(self.run_id, {"workflow": workflow})
         self._refresh()
         self.event(event_type, payload={
             "stage": workflow.get("stage"),
@@ -680,6 +680,89 @@ class Conversation:
             await adapter.aclose()
 
 
+_VERIFICATION_REASON_TEXT = {
+    "no_workspace": "未指定工作区",
+    "missing_directory": "工作区目录不存在",
+    "too_many_files": "文件数超过扫描上限",
+    "too_many_bytes": "总字节数超过扫描上限",
+    "file_too_large": "单文件超过大小上限",
+    "scan_timeout": "扫描超时",
+    "tree_walk_failed": "文件树读取失败",
+    "git_command_failed": "git 命令执行失败",
+    "head_unresolved": "git HEAD 无法解析",
+}
+
+
+def _clip_middle(text: str, limit: int) -> str:
+    """长回复保留头尾、中间省略，并标注省略的字符数与 UTF-8 字节数。"""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head_len = limit // 2
+    tail_len = limit - head_len
+    omitted = text[head_len:len(text) - tail_len]
+    return (
+        text[:head_len]
+        + f"\n…（中间省略 {len(omitted)} 字符 / "
+        + f"{len(omitted.encode('utf-8'))} bytes）…\n"
+        + text[-tail_len:]
+    )
+
+
+def _expected_file_dirs(
+    requirements: dict[str, Any], workspace: str | None,
+) -> list[str]:
+    workspace_path = Path(workspace).expanduser() if workspace else None
+    result: list[str] = []
+    for raw in requirements.get("expected_files") or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        candidate = Path(text).expanduser()
+        if candidate.is_absolute():
+            if workspace_path is None:
+                continue
+            try:
+                relative = candidate.resolve().relative_to(workspace_path.resolve())
+            except (OSError, ValueError):
+                continue
+        else:
+            relative = candidate
+        parts = relative.parts
+        if parts and parts[0] not in result:
+            result.append(parts[0])
+    return result
+
+
+def _verification_excludes_for_requirements(
+    excludes: list[str] | None,
+    requirements: dict[str, Any],
+    workspace: str | None,
+) -> list[str]:
+    """expected_files 位于被默认排除的目录时，自动放开对应顶层目录以检测变化。"""
+    result = list(excludes or [])
+    for top in _expected_file_dirs(requirements, workspace):
+        if top in result:
+            result = [item for item in result if item != top]
+    return result
+
+
+def _verification_unavailable_message(
+    verification: dict[str, Any], workspace: str | None,
+) -> str:
+    before = verification.get("before") or {}
+    after = verification.get("after") or {}
+    snapshot = before if before.get("available") is False else after
+    reason = str(snapshot.get("reason") or "unknown")
+    detail = str(snapshot.get("detail") or "").strip()
+    description = _VERIFICATION_REASON_TEXT.get(reason, reason)
+    extra = f"；详情：{detail[:300]}" if detail else ""
+    return (
+        "只读任务无法获得完整工作区快照（"
+        f"{description}，reason={reason}，工作区={workspace or '未指定'}{extra}）；"
+        "已按 verification_unavailable 停止。"
+    )
+
+
 def resolve_reviewer(
     available_agents: Any, planner: str, worker: str, requested: str | None,
 ) -> str:
@@ -905,7 +988,7 @@ async def _run_discussion(conversation: Conversation, *,
                         "你是 Agent A（分析方案设计者）。根据 Agent B 的质疑修订只读分析计划；"
                         "不要修改文件。\n"
                         f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                        f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                        f"【Agent B 上一轮质疑】\n{_clip_middle(critique, 8000)}\n"
                         "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改分析计划。"
                         "不要输出代码修改步骤。\n"
                         f"{product_guidance}"
@@ -916,7 +999,7 @@ async def _run_discussion(conversation: Conversation, *,
                         "你是 Agent A（方案设计者）。根据 Agent B 的质疑修订方案；"
                         "不要修改文件。\n"
                         f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                        f"【Agent B 上一轮质疑】\n{critique[-8000:]}\n"
+                        f"【Agent B 上一轮质疑】\n{_clip_middle(critique, 8000)}\n"
                         "请逐项回应：接受哪些建议、拒绝哪些及理由、如何修改方案。"
                         "修订后的方案必须保留可观察的产品体验目标、真实运行验证方式与产物要求。\n"
                         f"{product_guidance}"
@@ -946,7 +1029,7 @@ async def _run_discussion(conversation: Conversation, *,
                 "你是 Agent B（独立分析审查者）。当前是只读分析前的讨论阶段，"
                 "OpenCode 处于只读模式；必须先读取工作区实际代码和文件，不得修改文件。\n"
                 f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                f"【Agent A 分析计划/修订】\n{proposal[-10000:]}\n"
+                f"【Agent A 分析计划/修订】\n{_clip_middle(proposal, 10000)}\n"
                 "请独立审查分析计划：检查范围是否完整、证据要求是否可执行、"
                 "分析维度与优先级是否有遗漏，指出新证据、反驳点或替代角度。"
                 "先确认它是否回答了用户真正关心的产品体验，而不是只做代码局部优化。"
@@ -960,7 +1043,7 @@ async def _run_discussion(conversation: Conversation, *,
                 "你是 Agent B（技术质疑者）。当前是执行前讨论阶段，"
                 "OpenCode 处于只读模式；必须先读取工作区实际代码，不得修改文件。\n"
                 f"用户目标：{goal}\n{workspace_context}{inherited_block}"
-                f"【Agent A 方案/修订】\n{proposal[-10000:]}\n"
+                f"【Agent A 方案/修订】\n{_clip_middle(proposal, 10000)}\n"
                 "请从独立产品/质量角度提出质疑：新发现的问题、反驳点、替代方案、"
                 "未解决风险；判断方案是否真正改善最终用户体验，是否只是局部堆细节，"
                 "是否覆盖真实运行、截图/交互/性能等可观察验收证据；"
@@ -995,8 +1078,8 @@ async def _run_discussion(conversation: Conversation, *,
                 "critique_message_id": critique_message_id,
                 "consensus": consensus,
                 "converged": converged,
-                "proposal": proposal[-4000:],
-                "critique": critique[-4000:],
+                "proposal": _clip_middle(proposal, 4000),
+                "critique": _clip_middle(critique, 4000),
             }
         )
         state.update(
@@ -1020,10 +1103,26 @@ async def _run_discussion(conversation: Conversation, *,
         if converged:
             break
     if not converged:
-        state.update(awaiting="blocked", status="not_converged")
+        # 未收敛提前阻断：不再调用 Planner 生成契约，避免浪费大调用并触发 payload 超限。
+        kind = "AnalysisBrief" if analysis_only else "ImplementationContract"
+        blocked_contract = (
+            f"# {kind}（讨论未收敛，阻断）\n\n"
+            f"## 用户目标\n{goal}\n\n"
+            f"## Agent A 最终方案/修订\n{_clip_middle(proposal, 8000)}\n\n"
+            f"## Agent B 最后一轮质疑\n{_clip_middle(critique, 8000)}\n\n"
+            "## 处理结果\n讨论未收敛，未生成可执行契约，也未进入执行阶段。\n"
+            "\nCONSENSUS: NO"
+        )
+        state.update(
+            rounds=rounds, current_round=rounds, proposal=proposal, critique=critique,
+            consensus=consensus, converged=False, contract=blocked_contract,
+            contract_fallback=False, awaiting="blocked", status="not_converged",
+        )
+        save_checkpoint("workflow_discussion_blocked")
+        return blocked_contract, discussion_info(False)
     contract_context = (
-        f"【Agent A 最终方案/修订】\n{proposal[-10000:]}\n\n"
-        f"【Agent B 最后一轮质疑与确认】\n{critique[-8000:]}\n\n"
+        f"【Agent A 最终方案/修订】\n{_clip_middle(proposal, 10000)}\n\n"
+        f"【Agent B 最后一轮质疑与确认】\n{_clip_middle(critique, 8000)}\n\n"
         "【契约编写要求】\n"
         "- 必须逐项回应 Agent B 最后一轮质疑：已接受的意见写入契约，拒绝的说明理由；\n"
         "- 明确列出仍未解决的分歧与风险，不得把未解决写成已解决；\n"
@@ -1090,9 +1189,9 @@ async def _run_discussion(conversation: Conversation, *,
                     "# AnalysisBrief（自动降级）\n\n"
                     f"## 用户目标\n{goal}\n\n"
                     "## 讨论结论（截断）\n"
-                    f"{proposal[-4000:]}\n\n"
+                    f"{_clip_middle(proposal, 4000)}\n\n"
                     "## 最后质疑与风险\n"
-                    f"{critique[-2500:]}\n\n"
+                    f"{_clip_middle(critique, 2500)}\n\n"
                     "## 执行要求\n"
                     "- 依据上述目标与讨论结论实际读取工作区代码，只做分析。\n"
                     "- 输出带文件/行号证据的改进要点，不要修改代码。\n"
@@ -1103,9 +1202,9 @@ async def _run_discussion(conversation: Conversation, *,
                     "# ImplementationContract（自动降级）\n\n"
                     f"## 用户目标\n{goal}\n\n"
                     "## 讨论结论（截断）\n"
-                    f"{proposal[-4000:]}\n\n"
+                    f"{_clip_middle(proposal, 4000)}\n\n"
                     "## 最后质疑与风险\n"
-                    f"{critique[-2500:]}\n\n"
+                    f"{_clip_middle(critique, 2500)}\n\n"
                     "## 执行要求\n"
                     "- 依据上述目标与讨论结论实际修改工作区源码，不要只输出文档。\n"
                     "- 先检查当前代码，再实施最小可行变更；优先解决用户真实体验与宏观设计短板。\n"
@@ -1271,11 +1370,18 @@ async def run_collaboration(conversation: Conversation, *,
     reviewer = resolve_reviewer(
         available_reviewers, planner, worker, requested_reviewer,
     )
+    reviewer_mode = (
+        "independent_agent"
+        if reviewer not in {planner, worker}
+        else "same_model_isolated_session"
+    )
     workflow["reviewer"] = reviewer
+    workflow["reviewer_mode"] = reviewer_mode
     workflow.setdefault("planner", planner)
     workflow.setdefault("worker", worker)
     metadata: dict[str, Any] = {
         "planner": planner, "worker": worker, "reviewer": reviewer,
+        "reviewer_mode": reviewer_mode,
         "reviewer_independent_from_planner": reviewer != planner,
         "reviewer_fresh_session": True,
         "workspace": workspace, "read_only": read_only, **metadata_extra,
@@ -1465,8 +1571,14 @@ async def run_collaboration(conversation: Conversation, *,
             stage = workflow.get("stage") or stage
             if stage == "work":
                 conversation.set_phase(RunPhase.EXECUTING)
-                verification_before = capture_workspace(
-                    workspace, exclude_dirs=verification_excludes,
+                effective_excludes = _verification_excludes_for_requirements(
+                    verification_excludes, requirements, workspace,
+                )
+                verification_includes = _expected_file_dirs(requirements, workspace)
+                verification_before = await asyncio.to_thread(
+                    capture_workspace,
+                    workspace, exclude_dirs=effective_excludes,
+                    include_dirs=verification_includes,
                     **(verification_limits or {}),
                 )
                 workflow["verification_before"] = verification_before
@@ -1517,8 +1629,10 @@ async def run_collaboration(conversation: Conversation, *,
                     role="worker", phase=RunPhase.EXECUTING,
                 )
                 work_text = work_reply.text
-                verification_after = capture_workspace(
-                    workspace, exclude_dirs=verification_excludes,
+                verification_after = await asyncio.to_thread(
+                    capture_workspace,
+                    workspace, exclude_dirs=effective_excludes,
+                    include_dirs=verification_includes,
                     **(verification_limits or {}),
                 )
                 changed = workspace_changed(verification_before, verification_after)
@@ -1549,8 +1663,9 @@ async def run_collaboration(conversation: Conversation, *,
                     message = (
                         "只读任务检测到工作区发生变化，已停止；请检查 git diff。"
                         if changed is True else
-                        "只读任务无法获得完整工作区快照（非 git 仓库或 git 不可用），"
-                        "已按 verification_unavailable 停止。"
+                        _verification_unavailable_message(
+                            workflow.get("verification") or {}, workspace,
+                        )
                     )
                     return {
                         "run_id": conversation.run_id, "approved": False,
@@ -1713,6 +1828,8 @@ async def run_collaboration(conversation: Conversation, *,
                 review_prompt = (
                     "你是独立质量审查者（使用独立 Reviewer 会话，不得以 Planner/Worker 的自我"
                     "陈述替代实际产品证据）。请结合任务方案、实测证据与执行结果进行审查。\n"
+                    f"当前 reviewer_mode={reviewer_mode}；同模型隔离会话模式必须依赖协调器实测"
+                    "报告/硬门禁，不能仅凭自述批准。\n"
                     f"{workspace_context}"
                     f"{inherited_block}"
                     f"{verification_text}"
@@ -1727,8 +1844,9 @@ async def run_collaboration(conversation: Conversation, *,
                     "如果工作目录已提供，而执行结果声称“未收到代码”，应视为未完成任务。\n"
                     "产品验收规则：缺少真实运行/截图/交互/性能证据时，不能仅凭类型检查或单元测试"
                     "批准游戏、网页或 UI 任务；协调器提供产品实测报告时，未通过或缺少关键维度必须"
-                    "revision_required/blocked，不得 approved；approved 的 evidence 必须明确引用"
-                    "报告中的验收维度 ID、命令 ID、产物路径或产物哈希，否则批准无效。\n"
+                    "revision_required/blocked，不得 approved；approved 必须通过 citations 严格引用"
+                    "报告中真实存在且通过的 criterion/command/artifact，或在 evidence 中引用产物 "
+                    "SHA-256 前 12 位、报告清单文件名、带 PASS 状态的精确 ID。\n"
                     f"【任务方案】\n{plan}\n"
                     f"【执行结果】\n{work_text}\n\n"
                     f"{REVIEW_CONTRACT}"
@@ -1746,20 +1864,45 @@ async def run_collaboration(conversation: Conversation, *,
                 conversation.attach_reply_metadata(review_reply, {
                     "review_parse_error": str(exc),
                 })
-                workflow["stage"] = "failed"
-                workflow["error"] = f"invalid_review: {exc}"
-                conversation.save_workflow(workflow, event_type="workflow_review_invalid")
-                conversation.finish(
-                    RunStatus.FAILED, RunPhase.FAILED,
-                    {**metadata, "approved": False, "rounds": round_no,
-                     "reason": "invalid_review", "error": str(exc)},
+                correction_prompt = (
+                    "你上一次审查回复未通过 JSON 结构校验。请只输出一个合法的 JSON 对象，"
+                    "不要输出 JSON 之外的文字，也不要沿用上一次回复中的未转义引号。\n"
+                    f"上次解析错误（ValidationError 原文）：{exc}\n"
+                    f"{REVIEW_CONTRACT}"
                 )
-                return {
-                    "run_id": conversation.run_id, "approved": False,
-                    "rounds": round_no, "plan": plan, "work": work_text,
-                    "review": review_reply.text,
-                    "review_result": None, "error": f"审查结果结构非法：{exc}",
-                }
+                try:
+                    retry_reply = await conversation.ask(
+                        reviewer, correction_prompt, turn_id=round_no, timeout=timeout,
+                        dedupe_key=(
+                            f"{conversation.run_id}:{round_no}:reviewer-format-retry:{reviewer}"
+                        ),
+                        role="reviewer", phase=RunPhase.REVIEWING,
+                    )
+                    review = parse_review_result(retry_reply.text)
+                    review_reply = retry_reply
+                    conversation.attach_reply_metadata(review_reply, {
+                        "review_result": review.model_dump(mode="json"),
+                        "review_format_retry": True,
+                    })
+                except ReviewParseError as retry_exc:
+                    error_text = f"{exc}；格式纠错重试仍失败：{retry_exc}"
+                    conversation.attach_reply_metadata(review_reply, {
+                        "review_parse_error": error_text,
+                    })
+                    workflow["stage"] = "failed"
+                    workflow["error"] = f"invalid_review: {error_text}"
+                    conversation.save_workflow(workflow, event_type="workflow_review_invalid")
+                    conversation.finish(
+                        RunStatus.FAILED, RunPhase.FAILED,
+                        {**metadata, "approved": False, "rounds": round_no,
+                         "reason": "invalid_review", "error": error_text},
+                    )
+                    return {
+                        "run_id": conversation.run_id, "approved": False,
+                        "rounds": round_no, "plan": plan, "work": work_text,
+                        "review": review_reply.text,
+                        "review_result": None, "error": f"审查结果结构非法：{error_text}",
+                    }
             conversation.attach_reply_metadata(review_reply, {
                 "review_result": review.model_dump(mode="json"),
             })
@@ -1768,11 +1911,47 @@ async def run_collaboration(conversation: Conversation, *,
 
             if (
                 review.decision == "approved"
+                and reviewer_mode == "same_model_isolated_session"
+                and not analysis_only
+                and resolve_evaluation_profile(evaluation, workspace).project_type
+                in {"game", "web"}
+                and not (
+                    evaluation_report is not None
+                    and evaluation_report.active
+                    and evaluation_report.passed
+                )
+            ):
+                message = (
+                    "Reviewer 与 Planner/Worker 共用同一模型配置（same_model_isolated_session），"
+                    "此类产品任务必须依赖协调器产品实测硬门禁后才能批准；请配置 "
+                    "evaluation.commands 或改用第三个独立 Reviewer Agent。"
+                )
+                workflow["stage"] = "failed"
+                workflow["error"] = "same_model_reviewer_requires_product_evidence"
+                conversation.save_workflow(
+                    workflow, event_type="workflow_same_model_review_blocked",
+                )
+                conversation.finish(
+                    RunStatus.FAILED, RunPhase.FAILED,
+                    {**metadata, "approved": False, "rounds": round_no,
+                     "reason": "same_model_reviewer_requires_product_evidence",
+                     "review": review.model_dump(mode="json")},
+                )
+                return {
+                    "run_id": conversation.run_id, "approved": False,
+                    "rounds": round_no, "plan": plan, "work": work_text,
+                    "review": review_reply.text,
+                    "review_result": review.model_dump(mode="json"),
+                    "error": message,
+                }
+
+            if (
+                review.decision == "approved"
                 and evaluation_report is not None
                 and evaluation_report.active
                 and (
                     not evaluation_report.passed
-                    or not review_cites_evaluation(review.evidence, evaluation_report)
+                    or not review_cites_evaluation(review, evaluation_report)
                 )
             ):
                 message = (

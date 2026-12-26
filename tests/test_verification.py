@@ -295,7 +295,125 @@ def test_scan_limit_marks_unavailable(tmp_path: Path) -> None:
     repo = tmp_path / "repo-limit"
     repo.mkdir()
     _make_repo(repo)
+    (repo / "a.txt").write_text("changed for limit\n", encoding="utf-8")
     snapshot = capture_workspace(repo, max_file_bytes=1)
     assert snapshot["available"] is False
     assert snapshot["reason"] == "file_too_large"
     assert snapshot["files"] == 0
+
+
+def test_git_clean_repo_does_not_hash_unchanged_files(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
+    repo = tmp_path / "repo-clean"
+    repo.mkdir()
+    _make_repo(repo)
+    before = capture_workspace(repo)
+    assert before["available"] is True
+    assert before["fingerprint_mode"] == "git_changed_files"
+    assert before["files"] == 0
+    (repo / "new.txt").write_text("new\n", encoding="utf-8")
+    after = capture_workspace(repo)
+    assert after["files"] == 1
+    assert after["changed_files"] == ["new.txt"]
+    assert workspace_changed(before, after) is True
+
+
+class _DistWorker(_Scripted):
+    def __init__(self, name: str, workspace: Path) -> None:
+        super().__init__(name, "执行完成")
+        self.workspace = workspace
+
+    async def send_message(self, session_id: str, text: str, *, timeout=None) -> MessageRef:
+        target = self.workspace / "dist"
+        target.mkdir(exist_ok=True)
+        (target / "app.js").write_text("console.log('built');\n", encoding="utf-8")
+        return await super().send_message(session_id, text, timeout=timeout)
+
+
+def test_expected_files_in_excluded_dir_override_excludes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-dist"
+    repo.mkdir()
+    _make_repo(repo)
+    store = Store(tmp_path / "dist.db")
+    approved = json.dumps({
+        "decision": "approved", "summary": "ok", "findings": [],
+        "evidence": ["changed"], "confidence": 0.95,
+    })
+    adapters = {
+        "planner": _Scripted("planner", "方案"),
+        "worker": _DistWorker("worker", repo),
+        "reviewer": _Scripted("reviewer", approved),
+    }
+    conversation = Conversation(store, adapters, goal="dist 交付文件")
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="dist 交付文件", workspace=str(repo),
+        verification_excludes=["dist", "data"],
+        requirements={"require_code_change": True, "expected_files": ["dist/app.js"]},
+    ))
+
+    assert result["approved"] is True
+    verification = conversation.get_workflow()["verification"]
+    assert verification["changed"] is True
+    assert "dist" not in verification["before"]["exclude_dirs"]
+    assert "app.js" in " ".join(verification["after"]["changed_files"])
+    store.close()
+
+
+def test_verification_unavailable_message_uses_actual_reason() -> None:
+    from agentorchestrator.orchestrator.engine import _verification_unavailable_message
+
+    message = _verification_unavailable_message({
+        "before": {"available": False, "reason": "too_many_files",
+                   "detail": "limit reached"},
+        "after": {},
+    }, "F:/repo")
+    assert "too_many_files" in message
+    assert "文件数超过扫描上限" in message
+    assert "limit reached" in message
+    assert "非 git 仓库" not in message
+    assert "verification_unavailable" in message
+
+
+def test_capture_workspace_runs_off_event_loop(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    import time
+
+    import agentorchestrator.orchestrator.engine as engine_module
+
+    main_thread = threading.get_ident()
+    called_threads: list[int] = []
+
+    def fake_capture(*args, **kwargs):
+        called_threads.append(threading.get_ident())
+        time.sleep(0.03)
+        return {
+            "available": True, "vcs": "filesystem", "files": 1, "bytes": 1,
+            "tree_hash": "t", "fingerprint": "f", "head": "", "status": "",
+            "diff_stat": "", "exclude_dirs": [],
+        }
+
+    monkeypatch.setattr(engine_module, "capture_workspace", fake_capture)
+    store = Store(tmp_path / "async.db")
+    approved = json.dumps({
+        "decision": "approved", "summary": "ok", "findings": [],
+        "evidence": ["e"], "confidence": 0.9,
+    })
+    adapters = {
+        "planner": _Scripted("planner", "方案"),
+        "worker": _Scripted("worker", "完成"),
+        "reviewer": _Scripted("reviewer", approved),
+    }
+    conversation = Conversation(store, adapters, goal="异步快照")
+
+    result = run(run_collaboration(
+        conversation, planner="planner", worker="worker", reviewer="reviewer",
+        max_rounds=1, goal="异步快照", workspace=str(tmp_path),
+    ))
+
+    assert result["approved"] is True
+    assert len(called_threads) == 2
+    assert all(item != main_thread for item in called_threads)
+    store.close()

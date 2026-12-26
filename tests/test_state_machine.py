@@ -598,6 +598,19 @@ class PayloadFailPlanner(ScriptedAdapter):
         return await super().send_message(session_id, text, timeout=timeout)
 
 
+def test_clip_middle_keeps_head_tail_and_reports_omitted_bytes() -> None:
+    from agentorchestrator.orchestrator.engine import _clip_middle
+
+    text = "HEAD-" + ("x" * 1000) + "-TAIL"
+    clipped = _clip_middle(text, 80)
+    assert clipped.startswith("HEAD-")
+    assert clipped.endswith("-TAIL")
+    assert "中间省略" in clipped
+    assert "bytes" in clipped
+    assert len(clipped) < len(text)
+    assert _clip_middle("short", 80) == "short"
+
+
 def test_discussion_without_consensus_blocks_before_worker(store: Store) -> None:
     approved = '{"decision":"approved","summary":"ok","evidence":["e"],"confidence":0.9}'
     planner = ScriptedAdapter("planner", ["初始方案", "未生效契约"])
@@ -621,6 +634,7 @@ def test_discussion_without_consensus_blocks_before_worker(store: Store) -> None
     assert result["approved"] is False
     assert "未收敛" in result["error"]
     assert worker.calls == []
+    assert len(planner.calls) == 1  # 未收敛早退，不再调用 Planner 生成契约
     assert "CONSENSUS: NO" in conversation.get_workflow()["plan"]
 
 

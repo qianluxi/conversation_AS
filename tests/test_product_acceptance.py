@@ -53,6 +53,10 @@ APPROVED_CITED = json.dumps({
     "summary": "产品实测证据充分",
     "findings": [],
     "evidence": ["visual_quality：game-shot.png 与 trace.json 已由协调器实测报告核验"],
+    "citations": [
+        {"type": "criterion", "id": "visual_quality", "passed": True},
+        {"type": "command", "id": "capture", "passed": True},
+    ],
     "confidence": 0.92,
 }, ensure_ascii=False)
 
@@ -391,6 +395,111 @@ def test_api_product_evidence_fails_closed_and_rejects_planner_reviewer(tmp_path
             assert not any(step["role"] == "reviewer" for step in data["steps"])
     finally:
         store.close()
+
+
+def test_reviewer_json_format_retry_once_then_succeeds(tmp_path: Path) -> None:
+    approved = json.dumps({
+        "decision": "approved", "summary": "ok", "findings": [],
+        "evidence": ["worker 报告"], "confidence": 0.9,
+    }, ensure_ascii=False)
+    store = Store(tmp_path / "retry.db")
+    planner = ScriptedAdapter("planner", ["方案"])
+    worker = ScriptedAdapter("worker", ["完成"])
+    reviewer = ScriptedAdapter("reviewer", ["这不是 JSON", approved])
+    conversation = Conversation(
+        store,
+        {"planner": planner, "worker": worker, "reviewer": reviewer},
+        goal="格式纠错一次",
+    )
+
+    async def scenario() -> dict:
+        try:
+            return await run_collaboration(
+                conversation, planner="planner", worker="worker", reviewer="reviewer",
+                max_rounds=1, goal="格式纠错一次",
+            )
+        finally:
+            await conversation.close()
+
+    result = run(scenario())
+
+    assert result["approved"] is True
+    assert len(reviewer.calls) == 2
+    assert "ValidationError" in reviewer.calls[1]
+    assert "JSON 结构校验" in reviewer.calls[1]
+    messages = store.list_messages(conversation.run_id)
+    invalid_reply = next(message for message in messages if message.content == "这不是 JSON")
+    assert "review_parse_error" in invalid_reply.metadata
+    workflow = conversation.get_workflow()
+    assert workflow["reviewer_mode"] == "independent_agent"
+    store.close()
+
+
+def test_two_agent_fallback_marks_isolated_same_model_reviewer_mode(tmp_path: Path) -> None:
+    approved = json.dumps({
+        "decision": "approved", "summary": "ok", "findings": [],
+        "evidence": ["worker 报告"], "confidence": 0.9,
+    }, ensure_ascii=False)
+    store = Store(tmp_path / "fallback.db")
+    planner = ScriptedAdapter("planner", ["方案", approved])
+    worker = ScriptedAdapter("worker", ["完成"])
+    conversation = Conversation(store, {"planner": planner, "worker": worker}, goal="回退隔离")
+
+    async def scenario() -> dict:
+        try:
+            return await run_collaboration(
+                conversation, planner="planner", worker="worker",
+                reviewer=None, max_rounds=1, goal="回退隔离",
+            )
+        finally:
+            await conversation.close()
+
+    result = run(scenario())
+
+    assert result["approved"] is True
+    workflow = conversation.get_workflow()
+    assert workflow["reviewer_mode"] == "same_model_isolated_session"
+    assert workflow["reviewer"] == "planner"
+    assert store.get_binding(conversation.run_id, "planner:reviewer") is not None
+    assert "当前 reviewer_mode=same_model_isolated_session" in planner.calls[1]
+    store.close()
+
+
+def test_same_model_reviewer_requires_product_evidence_for_game_workspace(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "game-workspace"
+    workspace.mkdir()
+    (workspace / "package.json").write_text(
+        '{"dependencies": {"three": "0.180.0"}}', encoding="utf-8",
+    )
+    approved = json.dumps({
+        "decision": "approved", "summary": "ok", "findings": [],
+        "evidence": ["worker 报告"], "confidence": 0.9,
+    }, ensure_ascii=False)
+    store = Store(tmp_path / "same_model_game.db")
+    planner = ScriptedAdapter("planner", ["方案", approved])
+    worker = ScriptedAdapter("worker", ["完成"])
+    conversation = Conversation(store, {"planner": planner, "worker": worker}, goal="游戏")
+
+    async def scenario() -> dict:
+        try:
+            return await run_collaboration(
+                conversation, planner="planner", worker="worker",
+                reviewer=None, max_rounds=1, goal="游戏",
+                workspace=str(workspace),
+            )
+        finally:
+            await conversation.close()
+
+    result = run(scenario())
+
+    assert result["approved"] is False
+    assert "same_model_isolated_session" in result["error"]
+    assert conversation.get_workflow()["error"] == (
+        "same_model_reviewer_requires_product_evidence"
+    )
+    store.close()
 
 
 def test_prompts_allow_headless_browser_evidence_and_product_discussion(tmp_path: Path) -> None:

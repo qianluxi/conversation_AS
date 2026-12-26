@@ -588,6 +588,10 @@ function renderRun(data) {
   if (wbModel) {
     $("runMeta").innerHTML += `<div class="muted" style="margin-top:2px">WorkBuddy 模型：${esc(wbModel)}</div>`;
   }
+  const reviewerMode = run.metadata && run.metadata.reviewer_mode;
+  if (reviewerMode) {
+    $("runMeta").innerHTML += `<div class="muted" style="margin-top:2px">Reviewer 模式：${esc(reviewerMode)}</div>`;
+  }
   renderReview(run, data);
   renderError(data);
   renderContinue(run, data);

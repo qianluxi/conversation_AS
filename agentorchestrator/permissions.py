@@ -41,8 +41,10 @@ class PendingPermission:
 class PermissionBroker:
     """把 ACP 的 ask 请求转成 UI 可确认的挂起项，超时默认拒绝。"""
 
-    def __init__(self, timeout: float = DEFAULT_PERMISSION_TIMEOUT) -> None:
+    def __init__(self, timeout: float = DEFAULT_PERMISSION_TIMEOUT,
+                 store: Any | None = None) -> None:
         self.timeout = timeout
+        self.store = store
         self._pending: dict[str, PendingPermission] = {}
 
     async def request(self, run_id: str, agent: str,
@@ -64,11 +66,19 @@ class PermissionBroker:
             future=asyncio.get_running_loop().create_future(),
         )
         self._pending[request.request_id] = request
+        if self.store is not None:
+            self.store.save_pending_request(
+                request.request_id, kind="permission", run_id=run_id, agent=agent,
+                payload={"tool": tool, "options": options, "message": message},
+                expires_at=request.created_at + self.timeout,
+            )
         try:
             return await asyncio.wait_for(
                 asyncio.shield(request.future), timeout=self.timeout,
             )
         except asyncio.TimeoutError:
+            if self.store is not None:
+                self.store.update_pending_request_status(request.request_id, "expired")
             return cancelled_result()
         finally:
             self._pending.pop(request.request_id, None)
@@ -95,6 +105,8 @@ class PermissionBroker:
             raise ValueError("必须提供 option_id 或 decision=allow/deny")
         request.resolved = True
         request.future.set_result(result)
+        if self.store is not None:
+            self.store.update_pending_request_status(request_id, "resolved")
         return result
 
     def cancel_run(self, run_id: str) -> None:
@@ -102,6 +114,10 @@ class PermissionBroker:
             if request.run_id == run_id and not request.future.done():
                 request.resolved = True
                 request.future.set_result(cancelled_result())
+                if self.store is not None:
+                    self.store.update_pending_request_status(
+                        request.request_id, "cancelled",
+                    )
 
     def pending(self, run_id: str | None = None) -> list[dict[str, Any]]:
         items = []
@@ -138,8 +154,10 @@ class PendingQuestion:
 class QuestionBroker:
     """把 OpenCode question 请求转成 UI 选择，超时按拒绝处理。"""
 
-    def __init__(self, timeout: float = DEFAULT_PERMISSION_TIMEOUT) -> None:
+    def __init__(self, timeout: float = DEFAULT_PERMISSION_TIMEOUT,
+                 store: Any | None = None) -> None:
         self.timeout = timeout
+        self.store = store
         self._pending: dict[str, PendingQuestion] = {}
 
     async def request(self, run_id: str, agent: str,
@@ -152,9 +170,17 @@ class QuestionBroker:
             future=asyncio.get_running_loop().create_future(),
         )
         self._pending[request.request_id] = request
+        if self.store is not None:
+            self.store.save_pending_request(
+                request.request_id, kind="question", run_id=run_id, agent=agent,
+                payload={"questions": questions},
+                expires_at=request.created_at + self.timeout,
+            )
         try:
             return await asyncio.wait_for(asyncio.shield(request.future), timeout=self.timeout)
         except asyncio.TimeoutError:
+            if self.store is not None:
+                self.store.update_pending_request_status(request.request_id, "expired")
             return None
         finally:
             self._pending.pop(request.request_id, None)
@@ -167,12 +193,18 @@ class QuestionBroker:
             raise RuntimeError("该问题请求已经处理")
         normalized = [[str(label) for label in answer] for answer in answers]
         request.future.set_result(normalized)
+        if self.store is not None:
+            self.store.update_pending_request_status(request_id, "resolved")
         return normalized
 
     def cancel_run(self, run_id: str) -> None:
         for request in list(self._pending.values()):
             if request.run_id == run_id and not request.future.done():
                 request.future.set_result(None)
+                if self.store is not None:
+                    self.store.update_pending_request_status(
+                        request.request_id, "cancelled",
+                    )
 
     def pending(self, run_id: str | None = None) -> list[dict[str, Any]]:
         items = []
